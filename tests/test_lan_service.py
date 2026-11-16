@@ -13,7 +13,7 @@ import time
 import pytest
 
 from aerialpod.db import repo
-from aerialpod.lan import crypto, pairing
+from aerialpod.lan import crypto, discovery, pairing
 from aerialpod.lan.protocol import Channel
 from aerialpod.lan.service import LanService, plain_address
 
@@ -250,3 +250,83 @@ def test_a_change_driven_push_never_checks_the_version(service, qapp):
         assert "snapshot" in [m["type"] for m in drain(sock, channel, qapp)]
     finally:
         sock.close()
+
+
+# ------------------------------------------------------------ addresses by hand
+
+
+@pytest.mark.parametrize("typed, stored", [
+    ("192.168.29.227", "192.168.29.227"),
+    ("  10.0.0.2 ", "10.0.0.2"),
+    ("127.0.0.1", "127.0.0.1"),
+    ("223.255.255.255", "223.255.255.255"),
+])
+def test_ipv4_addresses_are_accepted(typed, stored):
+    assert discovery.parse_ipv4(typed) == stored
+
+
+@pytest.mark.parametrize("typed", [
+    "192.168.1.29:227",      # the one that started this: a typo'd address and port
+    "192.168.29.227:47722",  # address and port in the address box
+    "192.168.1",             # too few octets
+    "192.168.1.2.3",         # too many
+    "192.168.1.256",         # out of range
+    "192.168.01.2",          # leading zero — octal to some resolvers
+    "0.0.0.0",               # "this network", not a peer
+    "224.0.0.1",             # multicast
+    "255.255.255.255",       # broadcast
+    "pi-desktop.local",      # hostnames are not addresses
+    "fe80::1",               # IPv6 is out of scope
+    "1.2.3.-4",
+    "1.2.3.4 5",
+    "",
+])
+def test_anything_else_is_refused(typed):
+    assert discovery.parse_ipv4(typed) is None
+
+
+def test_a_malformed_address_is_never_stored(service, qapp):
+    service.add_peer("192.168.1.29:227", 47722)
+    service.add_peer("192.168.29.227", 70000)
+    assert repo.manual_peers() == []
+
+
+def test_a_good_address_is_stored_clean(service, qapp):
+    service.add_peer(" 192.168.29.227 ", 47722)
+    assert repo.manual_peers() == [("192.168.29.227", 47722)]
+
+
+def test_a_malformed_address_saved_earlier_is_not_dialled(service, qapp, monkeypatch):
+    repo.add_manual_peer("192.168.1.29:227", 47722)
+    repo.add_manual_peer("127.0.0.1", 9)
+    dialled = []
+    monkeypatch.setattr(service, "_connect_to", lambda a, p: dialled.append((a, p)))
+    service._connect_known_peers()
+    assert dialled == [("127.0.0.1", 9)]
+
+
+# ------------------------------------------------------------ discovery
+
+
+def test_the_sweep_skips_peers_already_connected():
+    probed = []
+
+    def fake_probe(address, port, timeout):
+        probed.append(address)
+        return True
+
+    import aerialpod.lan.discovery as d
+    original = d.probe
+    d.probe = fake_probe
+    try:
+        found = d.sweep(47722, ["10.0.0.2", "10.0.0.3", "10.0.0.4"],
+                        exclude=frozenset({"10.0.0.3"}))
+    finally:
+        d.probe = original
+    assert sorted(probed) == ["10.0.0.2", "10.0.0.4"]
+    assert sorted(found) == ["10.0.0.2", "10.0.0.4"]
+
+
+def test_the_sweep_runs_often_enough_to_find_a_phone_quickly():
+    from aerialpod.lan import service as svc
+    assert svc.DISCOVERY_INTERVAL_MS <= 60_000

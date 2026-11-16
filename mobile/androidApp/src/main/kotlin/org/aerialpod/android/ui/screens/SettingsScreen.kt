@@ -16,7 +16,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -56,6 +60,9 @@ import org.aerialpod.android.ui.components.Card
 import org.aerialpod.android.ui.components.ScreenTitle
 import org.aerialpod.android.ui.theme.ACCENT_PRESETS
 import org.aerialpod.android.ui.theme.ThemeMode
+import org.aerialpod.core.lan.ipv4Problem
+import org.aerialpod.core.lan.isValidPort
+import org.aerialpod.core.lan.parseIpv4
 import org.aerialpod.android.ui.theme.parseHexColor
 import org.aerialpod.core.db.Repo
 import org.aerialpod.core.downloads.DownloadPolicy
@@ -135,6 +142,10 @@ fun SettingsScreen(graph: AppGraph) {
         .collectAsStateWithLifecycle(emptyList())
     val skipAds by remember(graph) { graph.library.stateBool(Repo.ADS_SKIP_ENABLED, true) }
         .collectAsStateWithLifecycle(true)
+    val discoverable by remember(graph) { graph.library.stateBool(Repo.LAN_LISTEN, false) }
+        .collectAsStateWithLifecycle(false)
+    val manualPeers by remember(graph) { graph.library.manualPeers }
+        .collectAsStateWithLifecycle(emptyList())
 
     val snapshot by produceState<Snapshot?>(null, graph, showAccount, showEnterCode, showManualPeer) {
         value = withContext(Dispatchers.IO) {
@@ -146,7 +157,6 @@ fun SettingsScreen(graph: AppGraph) {
                 subscriptions = graph.repo.subscribedPodcasts().size,
                 queued = graph.repo.queueEpisodeIds().size,
                 knownPeers = graph.repo.knownPeers().size,
-                manualPeers = graph.repo.manualPeers(),
                 unmatched = graph.repo.unmatchedCount(),
             )
         }
@@ -227,13 +237,13 @@ fun SettingsScreen(graph: AppGraph) {
 
         Section("Device sync") {
             Text(lanStatus, style = MaterialTheme.typography.bodyMedium)
-            if (snapshot?.knownPeers == 0 && snapshot?.manualPeers?.isEmpty() == true) {
-                // Worth saying plainly: a phone never listens and never sweeps
-                // the subnet, so a code on its own gives it nothing to dial.
+            if (snapshot?.knownPeers == 0 && manualPeers.isEmpty() && !discoverable) {
+                // Worth saying plainly: with discovery off a phone neither
+                // listens nor sweeps, so a code on its own gives it nothing to dial.
                 Text(
                     "Setting up takes two things: the same pairing code on both " +
-                        "devices, and this device's address — the phone dials out, " +
-                        "so it has to be told where.",
+                        "devices, and either \"Let my computer find this phone\" " +
+                        "below or your computer's address.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -264,6 +274,25 @@ fun SettingsScreen(graph: AppGraph) {
                 }) { Text("Sync now") }
             }
 
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Let my computer find this phone", modifier = Modifier.weight(1f))
+                Switch(
+                    checked = discoverable,
+                    onCheckedChange = { on ->
+                        if (on) ensureLocalNetwork()
+                        graph.actions.setDiscoverable(on)
+                    },
+                )
+            }
+            Text(
+                "While this is on and AerialPod is open or playing, a computer " +
+                    "with the same pairing code finds this phone by itself, " +
+                    "usually within a minute. It works over WireGuard too. " +
+                    "Turn it off when you don't need it, to save battery.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
             Field("This device", snapshot?.deviceId?.take(8)?.plus("…") ?: "…")
             Field("Peer port", snapshot?.lanPort?.toString() ?: "…")
             Field("Connected peers", peers.size.toString())
@@ -272,8 +301,19 @@ fun SettingsScreen(graph: AppGraph) {
             peers.forEach { peer ->
                 Field(peer.caption, peer.address)
             }
-            snapshot?.manualPeers?.forEach { (address, port) ->
-                Field("Manual", "$address:$port")
+            manualPeers.forEach { (address, port) ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        // Entries saved before addresses were checked can be
+                        // malformed; they are never dialled, and say so.
+                        val shown = if (parseIpv4(address) != null) "$address:$port"
+                        else "$address:$port (invalid)"
+                        Field("Manual", shown)
+                    }
+                    IconButton(onClick = { graph.actions.removePeerAddress(address, port) }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Remove $address")
+                    }
+                }
             }
         }
 
@@ -402,7 +442,6 @@ private data class Snapshot(
     val subscriptions: Int,
     val queued: Int,
     val knownPeers: Int,
-    val manualPeers: List<Pair<String, Int>>,
     val unmatched: Long,
 )
 
@@ -564,6 +603,14 @@ private fun EnterCodeDialog(graph: AppGraph, onDismiss: () -> Unit) {
 private fun ManualPeerDialog(graph: AppGraph, defaultPort: Int, onDismiss: () -> Unit) {
     var address by remember { mutableStateOf("") }
     var port by remember { mutableStateOf(defaultPort.toString()) }
+    val addressError = ipv4Problem(address)
+    val portNumber = port.toIntOrNull()
+    val portError = if (port.isNotEmpty() && (portNumber == null || !isValidPort(portNumber))) {
+        "Ports run from 1 to 65535."
+    } else {
+        null
+    }
+    val valid = parseIpv4(address) != null && portNumber != null && isValidPort(portNumber)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add a peer address") },
@@ -572,19 +619,26 @@ private fun ManualPeerDialog(graph: AppGraph, defaultPort: Int, onDismiss: () ->
                 OutlinedTextField(
                     value = address,
                     onValueChange = { address = it },
-                    label = { Text("Address") },
+                    label = { Text("IPv4 address") },
+                    placeholder = { Text("192.168.1.20") },
                     singleLine = true,
+                    isError = addressError != null,
+                    supportingText = addressError?.let { { Text(it) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 )
                 OutlinedTextField(
                     value = port,
-                    onValueChange = { port = it.filter(Char::isDigit) },
+                    onValueChange = { port = it.filter(Char::isDigit).take(5) },
                     label = { Text("Port") },
                     singleLine = true,
+                    isError = portError != null,
+                    supportingText = portError?.let { { Text(it) } },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
                 Text(
-                    "The phone never listens, so it has to know where to dial. " +
-                        "Ports differ per install — check the desktop's setting.",
+                    "Only needed when \"Let my computer find this phone\" can't " +
+                        "reach it, such as WireGuard with a /32 address. Ports " +
+                        "differ per install — check the computer's setting.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -592,9 +646,10 @@ private fun ManualPeerDialog(graph: AppGraph, defaultPort: Int, onDismiss: () ->
         },
         confirmButton = {
             TextButton(
-                enabled = address.isNotBlank() && port.isNotBlank(),
+                enabled = valid,
                 onClick = {
-                    graph.actions.addPeerAddress(address, port.toIntOrNull() ?: defaultPort)
+                    val clean = parseIpv4(address) ?: return@TextButton
+                    graph.actions.addPeerAddress(clean, portNumber ?: defaultPort)
                     onDismiss()
                 },
             ) { Text("Add") }

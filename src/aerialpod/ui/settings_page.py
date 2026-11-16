@@ -345,11 +345,20 @@ class SettingsPage(QWidget):
         add_row.addWidget(find_btn)
         form.addRow(add_row)
 
+        manual_row = QHBoxLayout()
         self.lan_manual = QListWidget()
         self.lan_manual.setMaximumHeight(70)
         self.lan_manual.setToolTip("Double-click an entry to remove it.")
         self.lan_manual.itemDoubleClicked.connect(self._on_remove_manual_peer)
-        form.addRow("Added by hand", self.lan_manual)
+        manual_row.addWidget(self.lan_manual, 1)
+        self.lan_manual_remove = QPushButton("Remove")
+        self.lan_manual_remove.setEnabled(False)
+        self.lan_manual_remove.clicked.connect(self._on_remove_selected_peer)
+        self.lan_manual.itemSelectionChanged.connect(
+            lambda: self.lan_manual_remove.setEnabled(bool(self.lan_manual.selectedItems()))
+        )
+        manual_row.addWidget(self.lan_manual_remove, 0, Qt.AlignmentFlag.AlignTop)
+        form.addRow("Added by hand", manual_row)
 
         self.lan_status = QLabel("")
         self.lan_status.setObjectName("SyncStatus")
@@ -547,24 +556,44 @@ class SettingsPage(QWidget):
         text = self.lan_peer_host.text().strip()
         if not text:
             return
-        # "host" or "host:port" — the port is optional and usually ours.
-        address, _, port_text = text.rpartition(":")
-        if not address:
-            address, port = text, int(repo.get_state("lan_port"))
+        # "address" or "address:port" — the port is optional and usually ours.
+        address_text, sep, port_text = text.rpartition(":")
+        if not sep:
+            address_text, port_text = text, ""
+        address = discovery.parse_ipv4(address_text)
+        if address is None:
+            # Left in the box so it can be corrected rather than retyped.
+            self.lan_status.setText(
+                f"\u201c{address_text}\u201d isn't an IPv4 address. "
+                "Enter one like 192.168.1.20, optionally followed by :port."
+            )
+            return
+        if port_text:
+            port = int(port_text) if port_text.isdigit() else 0
+            if not 1 <= port <= 65535:
+                self.lan_status.setText(
+                    f"\u201c{port_text}\u201d isn't a port. Ports run from 1 to 65535."
+                )
+                return
         else:
-            try:
-                port = int(port_text)
-            except ValueError:
-                address, port = text, int(repo.get_state("lan_port"))
+            port = int(repo.get_state("lan_port"))
         self.client.lan_add_peer(address, port)
         self.lan_peer_host.clear()
-        self._reload_manual_peers()
+        # The daemon writes the row; don't wait for it to show what was added.
+        if not self.lan_manual.findItems(f"{address}:{port}", Qt.MatchFlag.MatchExactly):
+            self.lan_manual.addItem(f"{address}:{port}")
         self.lan_status.setText(f"Looking for {address} on port {port}…")
+
+    def _on_remove_selected_peer(self) -> None:
+        for item in self.lan_manual.selectedItems():
+            self._on_remove_manual_peer(item)
 
     def _on_remove_manual_peer(self, item) -> None:
         address, _, port = item.text().rpartition(":")
         self.client.lan_remove_peer(address, int(port))
-        self._reload_manual_peers()
+        # Removed from the widget directly: reloading from the database here
+        # would race the daemon's delete and could show the entry again.
+        self.lan_manual.takeItem(self.lan_manual.row(item))
 
     def _reload_manual_peers(self) -> None:
         self.lan_manual.clear()

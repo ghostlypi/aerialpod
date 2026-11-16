@@ -176,12 +176,13 @@ data class Ident(
     @SerialName("device_id") val deviceId: String,
     val caption: String,
     /**
-     * Where to reach us next time — zero from a phone, which never listens.
+     * Where to reach us next time — the peer port while the phone is
+     * listening for discovery, zero otherwise.
      *
      * The desktop reads a zero as "no opinion" and falls back to its own port,
      * so it will remember us and dial an address nothing is bound to. That
-     * costs one TCP SYN per retry and is the accepted price of dial-out-only:
-     * the alternative is a new protocol field the desktop does not yet know.
+     * costs one TCP SYN per retry, and is how a phone that turns discovery on
+     * later gets picked up again at its remembered address.
      */
     val port: Int = 0,
     /**

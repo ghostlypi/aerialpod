@@ -61,6 +61,34 @@ def local_networks() -> list[ipaddress.IPv4Network]:
     return nets
 
 
+def parse_ipv4(text: str) -> str | None:
+    """The only address form accepted by hand: dotted-quad IPv4, or None.
+
+    Identical to `parseIpv4` in the phone app (lan/Ipv4.kt), so an address one
+    end accepts the other does too: four decimal octets of 0–255 with no
+    leading zeros, a first octet of 1–223 (0.x is "this network", 224 and up
+    multicast and reserved — none can be a peer), surrounding whitespace
+    forgiven and nothing else. Anything looser used to be stored as typed and
+    then dialled as a hostname that could never resolve.
+    """
+    parts = text.strip().split(".")
+    if len(parts) != 4:
+        return None
+    octets = []
+    for part in parts:
+        if not (1 <= len(part) <= 3) or not all("0" <= c <= "9" for c in part):
+            return None
+        if len(part) > 1 and part[0] == "0":
+            return None
+        value = int(part)
+        if value > 255:
+            return None
+        octets.append(value)
+    if not 1 <= octets[0] <= 223:
+        return None
+    return ".".join(str(o) for o in octets)
+
+
 def own_addresses() -> set[str]:
     return {
         addr.toString()
@@ -69,9 +97,9 @@ def own_addresses() -> set[str]:
     }
 
 
-def candidate_addresses() -> list[str]:
-    """Every host address worth probing, minus this machine's own."""
-    mine = own_addresses()
+def candidate_addresses(exclude: set[str] | frozenset[str] = frozenset()) -> list[str]:
+    """Every host address worth probing, minus this machine's own and [exclude]."""
+    mine = own_addresses() | set(exclude)
     seen: set[str] = set()
     out: list[str] = []
     for net in local_networks():
@@ -98,11 +126,20 @@ def sweep(
     port: int = DEFAULT_PORT,
     addresses: list[str] | None = None,
     *,
+    exclude: set[str] | frozenset[str] = frozenset(),
     timeout: float = CONNECT_TIMEOUT,
     workers: int = SWEEP_WORKERS,
 ) -> list[str]:
-    """Blocking. Run it off the event loop — see LanService._sweep_worker."""
-    targets = candidate_addresses() if addresses is None else addresses
+    """Blocking. Run it off the event loop — see LanService._sweep_worker.
+
+    [exclude] is the peers already connected: knocking on them finds nothing
+    new, and on a listening phone it would wake the radio once a minute for no
+    reason.
+    """
+    if addresses is None:
+        targets = candidate_addresses(exclude)
+    else:
+        targets = [a for a in addresses if a not in exclude]
     if not targets:
         return []
     log.debug("sweeping %d address(es) on port %d", len(targets), port)

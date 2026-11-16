@@ -1,11 +1,12 @@
 # Device sync on Android and iOS
 
-The mobile apps join the existing peer mesh as **dial-out-only peers**. They
+The mobile apps join the existing peer mesh as **mostly dial-out peers** (see
+[Being found](#being-found) for the one exception). They
 speak the same wire protocol as the desktop, byte for byte, and require no
 change to `lan/crypto.py`, `lan/protocol.py` or the snapshot format in
 `lan/state.py`.
 
-## Why a phone never listens
+## Why a phone doesn't listen by default
 
 `Channel`'s role — client or server — decides only who speaks first during the
 handshake. Once `_establish()` runs, both ends hold a `Sealer` with keys for
@@ -26,6 +27,49 @@ That also removes the two things that make LAN sync hostile on mobile:
 
 The desktop keeps listening exactly as it does today. It is the rendezvous
 point; two phones sync through it rather than to each other.
+
+## Being found
+
+Dial-out-only has one cost: the phone must already know where the desktop is.
+A remembered address is right until the desktop moves. A laptop on a travel
+router gets an address on a different subnet, the phone keeps dialling the
+home one, and the user is left typing addresses by hand.
+
+So the phone can opt in to being found. **Let my computer find this phone**
+(Settings → Device sync, off by default) makes it listen on its peer port, and
+the desktop's existing sweep does the rest:
+
+- **TCP only.** No mDNS and no broadcast, for the reason the sweep exists at
+  all: neither crosses a WireGuard tunnel. A unicast sweep of the desktop's own
+  subnets reaches a phone on a tunnel `/24` exactly as it reaches one on WiFi.
+  (A `/32` tunnel still has nothing to sweep; that is what a typed address is
+  for.)
+- **The pairing code is the filter.** The sweep finds every open port; the
+  handshake rejects any device holding a different code before either side
+  learns anything, so being found by the wrong computer gets it nowhere.
+- **Only while it's worth the battery.** The phone listens only while the
+  toggle is on *and* the app is in the foreground or playing. That is also all
+  Android allows in practice, since a cached process is frozen and could not
+  answer anyway. Backgrounding the app closes the listener along with the
+  links (`onBackgrounded`).
+- **The sweep runs every minute,** not every fifteen, since it now decides how
+  long the user waits. It skips peers already connected, so a phone that has
+  been found isn't knocked on again.
+- **Once found, remembered.** The phone saves the desktop's address from the
+  inbound connection, so the next session dials it directly, toggle or not.
+
+Two ends can now dial each other at once. The phone keeps the duplicate the
+desktop keeps, using the same rule as `_preferred()` (keep the session whose
+client is the lower device id), or each end would close the other's survivor.
+`PhoneDiscoveryIT` checks the whole path against the real desktop code.
+
+## Typed addresses
+
+Addresses typed into either app are checked to be dotted-quad IPv4 before
+they're saved: `parseIpv4` on the phone, `discovery.parse_ipv4` on the
+desktop, with identical rules. Anything else used to be saved verbatim and
+dialled as a hostname, which fails before a packet leaves the phone. Both apps
+can remove a saved address.
 
 ## Sync triggers
 

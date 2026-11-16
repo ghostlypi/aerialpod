@@ -28,7 +28,11 @@ from .protocol import Channel, ProtocolError
 log = logging.getLogger(__name__)
 
 RETRY_INTERVAL_MS = 30_000        # revisit known peers we aren't connected to
-DISCOVERY_INTERVAL_MS = 900_000   # full sweep every 15 minutes
+# A full sweep every minute. A phone with "Let my computer find this phone" on
+# only listens while the app is open, so the sweep is what decides how long the
+# user waits — fifteen minutes was right for desktops that never move, and far
+# too slow for that. One port per address, skipping connected peers.
+DISCOVERY_INTERVAL_MS = 60_000
 RESYNC_INTERVAL_MS = 300_000      # periodic snapshot exchange as a safety net
 CONNECT_TIMEOUT_MS = 5_000
 
@@ -305,7 +309,9 @@ class LanService(QObject):
             if peer["device_id"] not in self._by_peer and peer["address"]:
                 self._connect_to(peer["address"], peer["port"] or port)
         for address, peer_port in repo.manual_peers():
-            self._connect_to(address, peer_port)
+            # Entries saved before addresses were checked can be malformed.
+            if discovery.parse_ipv4(address) is not None:
+                self._connect_to(address, peer_port)
 
     def _connect_to(self, address: str, port: int) -> None:
         if not self._running or (address, port) in self._pending:
@@ -509,8 +515,14 @@ class LanService(QObject):
 
     @Slot(str, int)
     def add_peer(self, address: str, port: int) -> None:
-        repo.add_manual_peer(address, port)
-        self._connect_to(address, port)
+        # The settings page checks first; this is the backstop for any other
+        # caller (D-Bus is reachable by anything in the session).
+        clean = discovery.parse_ipv4(address)
+        if clean is None or not 1 <= port <= 65535:
+            log.info("refusing a peer address that is not IPv4: %r:%r", address, port)
+            return
+        repo.add_manual_peer(clean, port)
+        self._connect_to(clean, port)
 
     # ------------------------------------------------------------ discovery
 
@@ -522,15 +534,17 @@ class LanService(QObject):
         if not repo.get_state("lan_scan_subnets"):
             return
         self._sweeping = True
-        threading.Thread(target=self._sweep_worker, daemon=True,
+        # Read here, on the service thread that owns the links.
+        connected = frozenset(link.address for link in self._by_peer.values())
+        threading.Thread(target=self._sweep_worker, args=(connected,), daemon=True,
                          name="aerialpod-lan-sweep").start()
 
-    def _sweep_worker(self) -> None:
+    def _sweep_worker(self, connected: frozenset[str]) -> None:
         """Off-thread: a subnet sweep blocks for seconds and would stall every
         live session if it ran on the event loop."""
         port = int(repo.get_state("lan_port"))
         try:
-            hosts = discovery.sweep(port)
+            hosts = discovery.sweep(port, exclude=connected)
         except Exception:  # noqa: BLE001
             log.exception("peer sweep failed")
             hosts = []

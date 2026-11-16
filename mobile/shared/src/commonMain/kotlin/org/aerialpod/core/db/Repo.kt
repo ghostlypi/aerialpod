@@ -103,6 +103,13 @@ class Repo(
 
     fun lanSyncEnabled(): Boolean = stateBool(LAN_SYNC_ENABLED, true)
 
+    /**
+     * Whether the phone accepts connections, so a computer's subnet sweep can
+     * find it with no address typed in. Off by default: listening is only
+     * worth its battery while the user is actually trying to sync.
+     */
+    fun lanListenEnabled(): Boolean = stateBool(LAN_LISTEN, false)
+
     // ---------------------------------------------------------------- podcasts
 
     fun podcastById(id: Long): Podcasts? =
@@ -418,6 +425,7 @@ class Repo(
         const val LAN_DEVICE_ID = "lan_device_id"
         const val LAN_PORT = "lan_port"
         const val LAN_SYNC_ENABLED = "lan_sync_enabled"
+        const val LAN_LISTEN = "lan_listen"
         const val ADS_SKIP_ENABLED = "ads_skip_enabled"
         const val DEFAULT_LAN_PORT = 47722L
     }

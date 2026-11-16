@@ -94,6 +94,12 @@ class Library(
             rows.firstOrNull()?.value_?.toBooleanStrictOrNull() ?: default
         }
 
+    /** Peer addresses typed in by hand, following adds and removals. */
+    val manualPeers: Flow<List<Pair<String, Int>>> =
+        db.lanPeersQueries.manualPeers().asFlow().mapToList(io).map { rows ->
+            rows.map { it.address to it.port.toInt() }
+        }
+
     /**
      * How much of the queue to keep downloaded, following changes.
      *

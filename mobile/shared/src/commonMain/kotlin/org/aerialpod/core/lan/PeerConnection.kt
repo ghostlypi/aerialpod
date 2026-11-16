@@ -21,14 +21,15 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
- * One outbound connection to a peer.
+ * One connection to a peer, outbound or inbound.
  *
  * Owns the socket and the protocol state machine; knows nothing about what the
- * messages mean. Outbound only, always — a phone never listens (see
- * docs/mobile-lan-sync.md). `Channel`'s role decides only who speaks first
- * during the handshake; once established, both ends hold keys for both
- * directions and messages flow each way over this one socket, so a listening
- * socket on the phone would buy nothing.
+ * messages mean. Usually outbound: the phone dials the desktop. Inbound only
+ * while the user has "Let my computer find this phone" on, when the desktop's
+ * subnet sweep dials *us* (see docs/mobile-lan-sync.md). `Channel`'s role
+ * decides only who speaks first during the handshake; once established, both
+ * ends hold keys for both directions and messages flow each way over this one
+ * socket, whichever end dialled.
  */
 
 const val CONNECT_TIMEOUT_MS = 5_000L
@@ -39,8 +40,8 @@ const val CONNECT_TIMEOUT_MS = 5_000L
  * The desktop needs this because its subnet sweep knocks on every open port,
  * most of which belong to something else entirely — an SSH daemon will happily
  * accept the connection and then wait forever. The phone does not sweep, but a
- * remembered address can just as easily be answered by something new, so the
- * deadline stays.
+ * remembered address can just as easily be answered by something new, and a
+ * listening phone is itself knocked on by every sweep, so the deadline stays.
  */
 const val HANDSHAKE_TIMEOUT_MS = 10_000L
 
@@ -58,11 +59,17 @@ fun plainAddress(text: String): String =
 
 class PeerConnection(
     val address: String,
+    /** The port we dialled — zero on an inbound connection, which dialled us. */
     val port: Int,
     private val key: ByteArray,
     private val ident: Ident,
     private val selector: SelectorManager,
+    /** A socket our listener accepted. Null for an outbound connection. */
+    private val accepted: Socket? = null,
 ) {
+    /** Client when we dialled, server when we were dialled. */
+    val role: Role = if (accepted == null) Role.CLIENT else Role.SERVER
+
     var peerId: String? = null
         private set
     var caption: String = ""
@@ -72,7 +79,7 @@ class PeerConnection(
 
     val established: Boolean get() = channel.established && peerId != null
 
-    private val channel = PeerChannel(Role.CLIENT, key)
+    private val channel = PeerChannel(role, key)
     private val lock = Mutex()
     private var socket: Socket? = null
     private var writeChannel: ByteWriteChannel? = null
@@ -80,7 +87,8 @@ class PeerConnection(
     private var closed = false
 
     /**
-     * Connect, handshake, and pump until the peer goes away or [close] is called.
+     * Connect (unless the socket was accepted), handshake, and pump until the
+     * peer goes away or [close] is called.
      *
      * Returns normally on a clean disconnect; throws on a failed dial or a
      * protocol violation, both of which the caller treats the same way — back
@@ -91,7 +99,7 @@ class PeerConnection(
         onReady: suspend (PeerConnection) -> Unit,
         onMessage: suspend (PeerConnection, JsonObject) -> Unit,
     ) {
-        val sock = withTimeout(CONNECT_TIMEOUT_MS) {
+        val sock = accepted ?: withTimeout(CONNECT_TIMEOUT_MS) {
             aSocket(selector).tcp().connect(InetSocketAddress(address, port))
         }
         socket = sock
@@ -110,6 +118,7 @@ class PeerConnection(
             writeChannel = write
 
             lock.withLock {
+                // A no-op for an accepted socket: the server waits to be spoken to.
                 channel.start()
                 flushLocked(write)
             }

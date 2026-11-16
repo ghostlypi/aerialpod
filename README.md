@@ -78,8 +78,13 @@ address, addresses you added by hand, then a bounded probe of the subnets this
 machine is on (one port each, `/22` and smaller only). A tunnel that gives the
 interface a normal `10.0.0.2/24` is therefore discovered automatically.
 
+Phones are found the same way. Turn on **Let my computer find this phone** in
+the phone's Settings → Device sync and, while AerialPod is open there, the
+computer's next sweep (once a minute) finds it. No address is needed, and only
+a device with the same pairing code gets past the handshake.
+
 If your WireGuard config assigns a bare `/32` there is no subnet to probe: add
-the peer's tunnel address by hand in Settings → Device sync. The address to
+the peer's tunnel address by hand in Settings → Device sync (IPv4 only). The address to
 type is shown on the other machine in the same panel. Allow TCP port `47722`
 between the peers.
 

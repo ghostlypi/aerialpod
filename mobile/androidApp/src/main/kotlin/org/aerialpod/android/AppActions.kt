@@ -153,6 +153,15 @@ class AppActions(
         core.lan.addManualPeer(address.trim(), port)
     }
 
+    fun removePeerAddress(address: String, port: Int) {
+        core.lan.removeManualPeer(address, port)
+    }
+
+    /** The "Let my computer find this phone" toggle. */
+    fun setDiscoverable(on: Boolean) {
+        core.lan.setDiscoverable(on)
+    }
+
     fun dialPeersNow() {
         core.lan.dialNow()
     }

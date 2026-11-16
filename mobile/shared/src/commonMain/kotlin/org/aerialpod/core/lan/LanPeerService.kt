@@ -1,6 +1,10 @@
 package org.aerialpod.core.lan
 
 import io.ktor.network.selector.SelectorManager
+import io.ktor.network.sockets.InetSocketAddress
+import io.ktor.network.sockets.ServerSocket
+import io.ktor.network.sockets.Socket
+import io.ktor.network.sockets.aSocket
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -21,15 +25,18 @@ import kotlinx.serialization.json.JsonObject
 import org.aerialpod.core.db.Repo
 
 /**
- * The mobile peer: a dial-out-only member of the desktop's mesh.
+ * The mobile peer: a member of the desktop's mesh that mostly dials out.
  *
  * Speaks the same wire protocol as the desktop, byte for byte, but omits the
  * three things that make `lan/service.py` hostile on a phone —
  *
- *  - **No listening socket.** One outbound TCP connection carries the whole
- *    conversation in both directions, so `QTcpServer` and `_on_incoming` have
- *    no mobile counterpart. `_preferred()` goes with them: two ends can never
- *    dial each other simultaneously when only one end dials at all.
+ *  - **No listening socket by default.** One outbound TCP connection carries
+ *    the whole conversation in both directions. The exception is discovery:
+ *    with "Let my computer find this phone" on, the phone listens on its peer
+ *    port while the app is open or playing, so the desktop's subnet sweep finds
+ *    it with no address typed in — TCP only, which is what lets it work over a
+ *    WireGuard subnet too. Two ends can then dial each other at once, so
+ *    [preferred] mirrors the desktop's `_preferred()` tie-break.
  *  - **No subnet sweep.** `discovery.sweep()` knocks on every host in the local
  *    /22. On iOS that reads as port-scanning and burns battery; on both
  *    platforms it is unnecessary, because the desktop is a stable, remembered
@@ -90,6 +97,8 @@ class LanPeerService(
     private var failures = 0
 
     private var retryJob: Job? = null
+    private var listener: ServerSocket? = null
+    private var acceptJob: Job? = null
     private var pathJob: Job? = null
     private var snapshotJob: Job? = null
 
@@ -114,6 +123,7 @@ class LanPeerService(
             if (dropped > 0) _status.value = "Pruned $dropped settled queue intent(s)."
 
             _status.value = "Looking for your other devices…"
+            startListening()
             dialKnownPeers()
         }
     }
@@ -129,6 +139,7 @@ class LanPeerService(
                 open
             }
             open.forEach { it.close() }
+            stopListening()
             _peers.value = emptyList()
             _status.value = "Device sync stopped."
         }
@@ -152,6 +163,7 @@ class LanPeerService(
     fun onForegrounded() {
         scope.launch {
             resetBackoff()
+            startListening()
             dialKnownPeers()
         }
     }
@@ -208,16 +220,41 @@ class LanPeerService(
                 open
             }
             open.forEach { it.close() }
+            // The listener goes too: a cached process is frozen and could not
+            // answer a sweep anyway, and this is where the battery goes.
+            stopListening()
             _peers.value = emptyList()
         }
     }
 
-    /** The WireGuard `/32` case: an address the user typed in by hand. */
+    /**
+     * An address the user typed in by hand — the WireGuard `/32` case, or any
+     * network where discovery is off. Refuses anything [parseIpv4] does not
+     * accept; the address box checks first, this is the backstop.
+     */
     fun addManualPeer(address: String, port: Int) {
+        val clean = parseIpv4(address) ?: return
+        if (!isValidPort(port)) return
         scope.launch {
-            repo.addManualPeer(address, port)
+            repo.addManualPeer(clean, port)
             resetBackoff()
-            connectTo(address, port)
+            connectTo(clean, port)
+        }
+    }
+
+    /** Forget a hand-typed address. A live connection to it stays up. */
+    fun removeManualPeer(address: String, port: Int) {
+        scope.launch { repo.removeManualPeer(address, port) }
+    }
+
+    /**
+     * The "Let my computer find this phone" toggle. Persisted, and applied at
+     * once; turning it off leaves any connection the desktop already made.
+     */
+    fun setDiscoverable(on: Boolean) {
+        scope.launch {
+            repo.setState(Repo.LAN_LISTEN, on)
+            if (on) startListening() else stopListening()
         }
     }
 
@@ -241,10 +278,16 @@ class LanPeerService(
             if (address.isEmpty()) continue
             targets += address to (peer.port.toInt().takeIf { it > 0 } ?: fallbackPort)
         }
-        targets += repo.manualPeers()
+        // Entries saved before addresses were checked can still be malformed;
+        // dialling one only fails before it leaves the phone.
+        targets += repo.manualPeers().filter { (address, _) -> parseIpv4(address) != null }
 
         if (targets.isEmpty()) {
-            _status.value = "No paired devices yet."
+            _status.value = if (isListening()) {
+                "Waiting for your computer to find this phone…"
+            } else {
+                "No paired devices yet."
+            }
             return
         }
         for ((address, port) in targets) connectTo(address, port)
@@ -318,7 +361,13 @@ class LanPeerService(
 
     private suspend fun onDialFailed(address: String, exc: Exception) {
         val attempts = mutex.withLock { ++failures }
-        _status.value = "Couldn't reach $address (${exc.message ?: "no route"})."
+        // While listening, a stale remembered address failing is expected —
+        // say so rather than let it read as the whole story.
+        _status.value = if (isListening()) {
+            "Couldn't reach $address. Waiting for your computer to find this phone…"
+        } else {
+            "Couldn't reach $address (${describe(exc)})."
+        }
         scheduleRetry(attempts)
     }
 
@@ -354,7 +403,13 @@ class LanPeerService(
 
         val adopted = mutex.withLock {
             val existing = links[peerId]
-            if (existing != null && existing !== connection) return@withLock false
+            if (existing != null && existing !== connection) {
+                // Both ends dialled each other — possible now that the phone can
+                // listen. Keep the one the desktop keeps, or each end drops the
+                // other's survivor and neither is left with a link.
+                if (preferred(existing, connection, peerId) === existing) return@withLock false
+                existing.close()
+            }
             links[peerId] = connection
             true
         }
@@ -368,8 +423,11 @@ class LanPeerService(
             caption = connection.caption,
             address = plainAddress(connection.address),
             // The peer's ident is authoritative about where to reach it next
-            // time; falling back on the port we dialled is the best we can do.
-            port = connection.peerPort.takeIf { it > 0 } ?: connection.port,
+            // time; falling back on the port we dialled is the best we can do,
+            // and an inbound connection dialled nothing, so assume ours.
+            port = connection.peerPort.takeIf { it > 0 }
+                ?: connection.port.takeIf { it > 0 }
+                ?: repo.lanPort(),
         )
         resetBackoff()
         emitPeers()
@@ -460,6 +518,125 @@ class LanPeerService(
     private fun ident() = Ident(
         deviceId = repo.lanDeviceId(),
         caption = deviceCaption,
-        port = 0, // a phone never listens; see Ident.port
+        // Zero unless listening; see Ident.port.
+        port = if (isListening()) repo.lanPort() else 0,
     )
+
+    // ---------------------------------------------------------------- discovery
+    //
+    // The phone never sweeps; the desktop does, once a minute, one TCP port per
+    // address on each subnet it is on. Listening is all it takes to be found,
+    // and since it is plain unicast TCP it reaches a phone on a WireGuard
+    // subnet as readily as on the same WiFi. The handshake decides the rest: a
+    // computer holding a different pairing code is refused before either side
+    // learns anything.
+
+    private fun isListening(): Boolean = listener != null
+
+    private suspend fun startListening() {
+        if (!repo.lanListenEnabled()) return
+        val port = repo.lanPort()
+        val bound = mutex.withLock {
+            if (!running || listener != null) return@withLock null
+            val socket = try {
+                // reuseAddress, so toggling off and on again doesn't collide
+                // with the old socket still in TIME_WAIT.
+                aSocket(selector).tcp().bind("0.0.0.0", port) { reuseAddress = true }
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (exc: Exception) {
+                _status.value = "Couldn't listen on port $port (${describe(exc)})."
+                return@withLock null
+            }
+            listener = socket
+            acceptJob = scope.launch { acceptLoop(socket) }
+            socket
+        } ?: return
+        val idle = mutex.withLock { links.isEmpty() }
+        if (idle && bound === listener) {
+            _status.value = "Waiting for your computer to find this phone…"
+        }
+    }
+
+    private suspend fun stopListening() {
+        val (socket, job) = mutex.withLock {
+            val pair = listener to acceptJob
+            listener = null
+            acceptJob = null
+            pair
+        }
+        job?.cancel()
+        runCatching { socket?.close() }
+    }
+
+    private suspend fun acceptLoop(socket: ServerSocket) {
+        while (true) {
+            val accepted = try {
+                socket.accept()
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (exc: Exception) {
+                return // closed by stopListening()
+            }
+            adoptInbound(accepted)
+        }
+    }
+
+    private fun adoptInbound(socket: Socket) {
+        val remote = socket.remoteAddress as? InetSocketAddress
+        // resolveAddress() reads the raw bytes; hostname could trigger a
+        // reverse DNS lookup, and we want the literal address to dial next time.
+        val address = remote?.resolveAddress()
+            ?.takeIf { it.size == 4 }
+            ?.joinToString(".") { (it.toInt() and 0xFF).toString() }
+            ?: plainAddress(remote?.hostname ?: "")
+        scope.launch {
+            if (!mutex.withLock { running }) {
+                runCatching { socket.close() }
+                return@launch
+            }
+            val connection = PeerConnection(
+                address = address,
+                port = 0,
+                key = channelKey(),
+                ident = ident(),
+                selector = selector,
+                accepted = socket,
+            )
+            try {
+                connection.run(scope, ::onReady, ::onMessage)
+            } catch (exc: CancellationException) {
+                throw exc
+            } catch (exc: ProtocolException) {
+                // Every sweep knocks once just to see the port is open, then
+                // hangs up — a clean close, not this. Reaching here means the
+                // other end spoke the protocol and failed the proof.
+                if (exc.message?.contains("failed authentication") == true) {
+                    _status.value = "$address tried to sync with a different pairing code."
+                }
+            } catch (exc: Exception) {
+                // A dropped connection from whoever it was. Nothing to report.
+            } finally {
+                onClosed(connection)
+            }
+        }
+    }
+
+    /**
+     * Of two links to the same peer, the one to keep: the session whose
+     * *client* is the lower device id. Identical to the desktop's
+     * `LanService._preferred()`, so both ends always drop the same one.
+     */
+    private fun preferred(a: PeerConnection, b: PeerConnection, theirs: String): PeerConnection {
+        val wantClient = repo.lanDeviceId() < theirs
+        return listOf(a, b).firstOrNull { (it.role == Role.CLIENT) == wantClient } ?: a
+    }
 }
+
+/**
+ * An exception in words. Several of the socket failures carry no message —
+ * `UnresolvedAddressException` among them — and a bare "no route" then sends
+ * the user looking at their network when the problem is the address.
+ */
+private fun describe(exc: Exception): String =
+    exc.message?.takeIf { it.isNotBlank() } ?: exc::class.simpleName ?: "unknown error"
