@@ -89,8 +89,9 @@ CPU_MODEL = "qwen3.5-4b-cpu"
 # "<model>@<version>", and a device re-analyses its own older ones
 # (ads.detector). 4: records the analysed file's size and hash, so the file
 # can be handed to peers (lan/files.py). 5: the 9B + 27B cascade, with word
-# timing at ad edges.
-VERSION = 5
+# timing at ad edges. 6: speech Whisper skipped — an ad in another language —
+# is transcribed on its own pass (untranscribed()).
+VERSION = 6
 
 
 def model_tag(key: str) -> str:
@@ -130,6 +131,29 @@ OPTIONS = [
         "products and companies, and its own intro, outro and credits."
     )},
 ]
+
+
+# Whisper transcribes in 30-second windows and settles on one language per
+# window. A Spanish ad that starts in the same window as the host's English
+# "bye" is skipped outright: the decoder writes "Bye." and jumps its timestamp
+# past the rest. Heard on its own, the same stretch transcribes cleanly. So any
+# hole this long between segments gets a second, solo pass (pipeline.py).
+GAP_MIN_S = 4.0
+
+
+def untranscribed(segments: list[tuple], duration_s: float,
+                  min_s: float = GAP_MIN_S) -> list[tuple[float, float]]:
+    """(start_s, end_s) of each stretch, at least `min_s` long, that no
+    Whisper segment covers: between segments, and before the first and after
+    the last."""
+    gaps, covered = [], 0.0
+    for start_s, end_s, *_ in sorted(segments, key=lambda s: s[0]):
+        if start_s - covered >= min_s:
+            gaps.append((covered, start_s))
+        covered = max(covered, end_s)
+    if duration_s - covered >= min_s:
+        gaps.append((covered, duration_s))
+    return gaps
 
 
 @dataclass

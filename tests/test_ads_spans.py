@@ -105,3 +105,17 @@ def test_a_long_segment_is_split_by_its_words_where_the_edge_is_checked():
 
 def test_segments_without_word_times_still_work():
     assert spans.lines_from_segments([(0.0, 7.0, "a", []), (7.0, 9.0, "b")])[0].text == "a"
+
+
+def test_untranscribed_finds_holes_whisper_skipped():
+    # The real case: "Bye." at 2139 s, then nothing until the next ad at 2167 s
+    # — a Spanish ad in between that Whisper, decoding in English, jumped over.
+    segs = [(0.0, 2139.2, "…and thanks, everybody."), (2167.3, 2168.7, "Hi, I'm Katie.")]
+    assert spans.untranscribed(segs, 2197.7) == [(2139.2, 2167.3), (2168.7, 2197.7)]
+
+
+def test_untranscribed_ignores_pauses_and_overlaps():
+    segs = [(5.0, 10.0, "a"), (12.0, 20.0, "b"), (15.0, 30.0, "c"), (31.0, 40.0, "d")]
+    assert spans.untranscribed(segs, 42.0) == [(0.0, 5.0)]
+    assert spans.untranscribed([], 3.0) == []
+    assert spans.untranscribed([], 60.0) == [(0.0, 60.0)]

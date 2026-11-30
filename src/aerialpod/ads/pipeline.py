@@ -79,49 +79,106 @@ def transcribe(audio: str, cache: Path | None) -> tuple[list, int]:
 
     A cache from before word timing was recorded is redone when there is real
     audio to redo it from: the word times are what let an ad's edge land
-    inside a long Whisper segment rather than at one of its ends.
+    inside a long Whisper segment rather than at one of its ends. One from
+    before gaps were filled gets just that pass, which takes seconds.
     """
+    cached = None
     if cache is not None and cache.exists():
         data = json.loads(cache.read_text())
-        has_words = any(len(s) > 3 for s in data["segments"])
-        if has_words or not Path(audio).is_file() or Path(audio).stat().st_size == 0:
-            return [tuple(s) for s in data["segments"]], int(data["duration_ms"])
+        segments, duration_ms = [tuple(s) for s in data["segments"]], int(data["duration_ms"])
+        has_words = any(len(s) > 3 for s in segments)
+        if (has_words and data.get("gaps_filled")) or not _playable(audio):
+            return segments, duration_ms
+        if has_words:
+            cached = segments, duration_ms
 
     # The GPU is shared with whatever else the user is doing — a game, another
     # CUDA app — so it can run out partway, not only at load. Either way the
     # CPU still gets there, just slower.
     try:
-        segments, duration_ms = _whisper(audio, "cuda", "int8_float16")
+        segments, duration_ms = _whisper(audio, "cuda", "int8_float16", cached)
     except Exception as exc:  # noqa: BLE001 — CTranslate2 raises plain RuntimeErrors
         print(f"whisper on CUDA failed ({exc}); using CPU", file=sys.stderr)
         gc.collect()
-        segments, duration_ms = _whisper(audio, "cpu", "int8")
+        segments, duration_ms = _whisper(audio, "cpu", "int8", cached)
 
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache.with_suffix(".part")
-        tmp.write_text(json.dumps({"duration_ms": duration_ms, "segments": segments}))
+        tmp.write_text(json.dumps({"duration_ms": duration_ms, "segments": segments,
+                                   "gaps_filled": True}))
         tmp.replace(cache)
     return segments, duration_ms
 
 
-def _whisper(audio: str, device: str, compute_type: str) -> tuple[list, int]:
-    from faster_whisper import WhisperModel
+def _playable(audio: str) -> bool:
+    return Path(audio).is_file() and Path(audio).stat().st_size > 0
+
+
+def _whisper(audio: str, device: str, compute_type: str,
+             cached: tuple[list, int] | None = None) -> tuple[list, int]:
+    """Transcribe `audio` — or take `cached`, a transcript of it — then fill its gaps."""
+    from faster_whisper import WhisperModel, decode_audio
 
     model = WhisperModel(WHISPER_MODEL, device=device, compute_type=compute_type)
+    samples = decode_audio(audio)  # once, for both passes
+    if cached is not None:
+        segments, duration_ms = cached
+    else:
+        segments, duration_ms = _transcribe(model, samples)
+    segments = _fill_gaps(model, samples, segments)
+    del model
+    gc.collect()
+    return segments, duration_ms
+
+
+def _segment(seg, offset: float = 0.0) -> tuple:
+    """(start_s, end_s, text, words) out of one faster-whisper segment."""
+    words = [[round(offset + w.start, 2), round(offset + w.end, 2), w.word]
+             for w in seg.words or []]
+    return round(offset + seg.start, 2), round(offset + seg.end, 2), seg.text, words
+
+
+def _transcribe(model, samples) -> tuple[list, int]:
     # VAD drops music beds and silence, which otherwise come back as
     # hallucinated text ("Thank you for watching") that the detector then has
     # to have an opinion about.
-    pieces, info = model.transcribe(audio, vad_filter=True, condition_on_previous_text=False,
+    pieces, info = model.transcribe(samples, vad_filter=True, condition_on_previous_text=False,
                                     word_timestamps=True)
     segments = []
     for seg in pieces:  # the transcription runs as this is consumed
-        words = [[round(w.start, 2), round(w.end, 2), w.word] for w in seg.words or []]
-        segments.append((round(seg.start, 2), round(seg.end, 2), seg.text, words))
+        segments.append(_segment(seg))
         progress(0.5 * seg.end / max(info.duration, 1), "transcribing")
-    del model
-    gc.collect()
     return segments, int(info.duration * 1000)
+
+
+SAMPLE_RATE = 16_000   # what decode_audio() resamples to
+GAP_SPEECH_MIN_S = 1.0  # shorter VAD speech in a gap is the tail of a word either side
+
+
+def _fill_gaps(model, samples, segments: list) -> list:
+    """Transcribe each run of speech VAD hears where Whisper wrote nothing
+    (spans.untranscribed), one run at a time, so each picks its own language.
+    Silence and music, which VAD hears no speech in, cost one VAD pass."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    added = []
+    for gap_start, gap_end in spans.untranscribed(segments, len(samples) / SAMPLE_RATE):
+        lo = int(gap_start * SAMPLE_RATE)
+        speech = get_speech_timestamps(samples[lo:int(gap_end * SAMPLE_RATE)], VadOptions())
+        for run in speech:
+            if (run["end"] - run["start"]) / SAMPLE_RATE < GAP_SPEECH_MIN_S:
+                continue
+            offset = (lo + run["start"]) / SAMPLE_RATE
+            pieces, info = model.transcribe(
+                samples[lo + run["start"]:lo + run["end"]], vad_filter=True,
+                condition_on_previous_text=False, word_timestamps=True)
+            found = [_segment(seg, offset) for seg in pieces]
+            if found:
+                print(f"gap at {offset:.0f}s: {len(found)} segment(s) of {info.language}",
+                      file=sys.stderr, flush=True)
+            added += found
+    return sorted(segments + added, key=lambda s: s[0])
 
 
 # ---------------------------------------------------------------- detect
