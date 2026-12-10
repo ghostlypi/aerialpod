@@ -69,20 +69,38 @@ install_ai() {
         "faster-whisper>=1.1" \
         "av<17"   # faster-whisper 1.2 passes metadata_errors=; PyAV 19 rejects it, 16 works
 
-    # The PyPI llama-cpp-python is CPU-only, and the 27B checker then takes
-    # most of a minute per line. Rebuilt with CUDA it runs those batches on the
-    # GPU even for layers left in RAM. Needs the CUDA toolkit (nvcc); without
-    # it the CPU build stays, and still works, slowly.
-    NVCC=$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)
-    if [[ -x $NVCC ]]; then
-        echo "Rebuilding llama-cpp-python with CUDA (several minutes)…"
-        LLAMA=$("$AI_VENV_DIR/bin/python" -c 'import llama_cpp; print(llama_cpp.__version__)')
-        CMAKE_ARGS="-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=native" CUDACXX="$NVCC" \
-            "${PIP[@]}" "${REBUILD[@]}" "llama-cpp-python==$LLAMA" \
-            || echo "note: CUDA build failed; keeping the CPU build" >&2
-        # The rebuild re-resolves numpy, and SemIf pins it.
-        "${PIP[@]}" "numpy==2.2.6"
+    # llama-cpp-python, rebuilt from a pinned commit: no release yet reads the
+    # Qwen4 checker's GGUF (architecture qwen4exp), and the PyPI one is
+    # CPU-only besides, which leaves either checker at most of a minute per
+    # line. Built with CUDA it runs SemIf's batches on the GPU even for the
+    # weights left in RAM: ~1.3 s a line. That needs a CUDA toolkit matching
+    # torch's (12.8): nvcc on PATH, /usr/local/cuda, or a conda env made with
+    #   conda create -n aerialpod-cuda -c conda-forge cuda-version=12.8 cuda-nvcc \
+    #       cuda-cudart-dev libcublas-dev cuda-nvrtc-dev cuda-nvml-dev "gxx_linux-64=14"
+    # (its GCC 14, because nvcc refuses newer host compilers). Without one the
+    # build is CPU-only, and still works, slowly.
+    LLAMA_REF=c4efd1b38fdf97a6c6c132ae5fa8c80f6bfbd400   # abetlen/llama-cpp-python; vendors llama.cpp 56354d96
+    CUDA_ENV=${AERIALPOD_CUDA_HOME:-$HOME/miniforge3/envs/$APP-cuda}
+    NVCC=$(command -v nvcc || true)
+    [[ -z $NVCC && -x /usr/local/cuda/bin/nvcc ]] && NVCC=/usr/local/cuda/bin/nvcc
+    [[ -z $NVCC && -x $CUDA_ENV/bin/nvcc ]] && NVCC=$CUDA_ENV/bin/nvcc
+    BUILD_ENV=()
+    if [[ -n $NVCC ]]; then
+        TOOLKIT=$(dirname "$(dirname "$NVCC")")
+        BUILD_ENV=(CUDACXX="$NVCC" PATH="$TOOLKIT/bin:$PATH"
+                   CMAKE_ARGS="-DGGML_CUDA=on -DCMAKE_CUDA_ARCHITECTURES=native -DCUDAToolkit_ROOT=$TOOLKIT")
+        HOST_CXX=$TOOLKIT/bin/x86_64-conda-linux-gnu-g++
+        [[ -x $HOST_CXX ]] && BUILD_ENV+=(CC="${HOST_CXX%++}cc" CXX="$HOST_CXX" CUDAHOSTCXX="$HOST_CXX")
+        echo "Building llama-cpp-python with CUDA from $TOOLKIT (several minutes)…"
+    else
+        echo "No CUDA toolkit found; building llama-cpp-python for the CPU only (several minutes)…"
     fi
+    env "${BUILD_ENV[@]}" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
+        "${PIP[@]}" "${REBUILD[@]}" \
+        "llama-cpp-python @ git+https://github.com/abetlen/llama-cpp-python@$LLAMA_REF" \
+        || echo "note: llama-cpp-python build failed; the Qwen4 checker won't load" >&2
+    # The rebuild re-resolves numpy, and SemIf pins it.
+    "${PIP[@]}" "numpy==2.2.6"
     echo "Done. Restart the daemon to pick it up:"
     echo "  systemctl --user restart $DAEMON"
     exit 0

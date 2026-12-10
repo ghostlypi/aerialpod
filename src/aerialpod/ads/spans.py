@@ -45,6 +45,15 @@ MODELS: dict[str, dict] = {
         "scan": "qwen3.5-9b-gpu",
         "check": "qwen3.8-27b",
     },
+    # Experimental: the same scan, checked by Qwen4-35B-A3B instead of the
+    # 27B. Kept beside the 27B cascade, not in place of it, so going back is
+    # one pick in Settings.
+    "cascade-9b-qwen4": {
+        "label": "Qwen3.5 9B scan + Qwen4 35B-A3B check (experimental)",
+        "backend": "cascade",
+        "scan": "qwen3.5-9b-gpu",
+        "check": "qwen4-35b-a3b",
+    },
     "qwen3.5-9b-gpu": {
         "label": "Qwen3.5 9B, 4-bit on the GPU",
         "backend": "torch",
@@ -63,6 +72,25 @@ MODELS: dict[str, dict] = {
         # Of 64 layers (~0.25 GB each): what an 8 GB card holds once the scan
         # has let go of it. Ignored by a CPU-only llama.cpp build.
         "gpu_layers": 24,
+    },
+    # A mixture of experts: 35B weights, ~3B of them used per token. Its GGUF
+    # architecture (qwen4exp) needs a llama.cpp newer than any llama-cpp-python
+    # release (install.sh builds one from git). The root tokenizer needs remote
+    # code, which SemIf refuses; the repo's tokenizer-compat copy is the same
+    # vocabulary as a plain tokenizers backend.
+    "qwen4-35b-a3b": {
+        "label": "Qwen4 35B-A3B, 4-bit, part on the GPU (experimental)",
+        "backend": "llamacpp",
+        "source": "Qwen/Qwen4-35B-A3B",
+        "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+        "tokenizer_subfolder": "tokenizer-compat",
+        "gguf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "gguf_revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+        # Split in two; llama.cpp finds the second beside the first.
+        "gguf_file": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        "gguf_extra": ["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"],
+        "gpu_layers": 40,
+        "cpu_experts": True,
     },
     "qwen3.5-4b-gpu": {
         "label": "Qwen3.5 4B, 8-bit on the GPU",

@@ -22,6 +22,7 @@ spans.py, next to this file, is stdlib-only for exactly that reason.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import gc
 import hashlib
 import json
@@ -199,12 +200,16 @@ def load_detector(key: str):
         _quiet_llama = llama_cpp.llama_log_callback(lambda _level, _text, _data: None)
         llama_cpp.llama_log_set(_quiet_llama, None)
 
+        for extra in spec.get("gguf_extra", ()):  # later shards of a split GGUF
+            hf_hub_download(spec["gguf_repo"], extra, revision=spec["gguf_revision"])
         gguf = hf_hub_download(spec["gguf_repo"], spec["gguf_file"],
                                revision=spec["gguf_revision"])
-        _offload(llamacpp_backend, llama_cpp, spec.get("gpu_layers", 0))
+        _offload(llamacpp_backend, llama_cpp, spec.get("gpu_layers", 0),
+                 spec.get("cpu_experts", False))
         model, tokenizer, metadata = llamacpp_backend.load_model(
-            spec["source"], spec["revision"], gguf, context_tokens=MAX_TOKENS,
+            _tokenizer_source(spec), spec["revision"], gguf, context_tokens=MAX_TOKENS,
         )
+        metadata["source"] = spec["source"]
         return model, tokenizer, metadata, llamacpp_backend.score_shared
 
     from semif_phase1.core import load_causal_model
@@ -217,7 +222,21 @@ def load_detector(key: str):
     return model, tokenizer, metadata, score_shared
 
 
-def _offload(backend, llama_cpp, layers: int) -> None:
+def _tokenizer_source(spec: dict) -> str:
+    """The repo id SemIf loads the reference tokenizer from, or — for a model
+    whose tokenizer sits in a subfolder — that folder, downloaded at the pinned
+    revision. SemIf takes a local folder plus the revision as its label."""
+    sub = spec.get("tokenizer_subfolder")
+    if not sub:
+        return spec["source"]
+    from huggingface_hub import snapshot_download
+
+    root = snapshot_download(spec["source"], revision=spec["revision"],
+                             allow_patterns=[f"{sub}/*"])
+    return str(Path(root) / sub)
+
+
+def _offload(backend, llama_cpp, layers: int, cpu_experts: bool = False) -> None:
     """Put `layers` of a GGUF model on the GPU, when llama.cpp was built with CUDA.
 
     SemIf's llama.cpp backend is CPU-only by design (it pins n_gpu_layers to 0).
@@ -225,17 +244,48 @@ def _offload(backend, llama_cpp, layers: int) -> None:
     multi-token batch on the GPU, streaming the CPU-resident weights over PCIe
     as it goes — and every SemIf decision is a ~100-token batch. For the 27B
     that is the difference between a night and a week.
+
+    `cpu_experts` is for a mixture of experts: every layer goes to the GPU but
+    the expert weights, the bulk of the model, stay in RAM (llama.cpp's
+    `-ot exps=CPU`). Attention and the shared weights then fit the card.
     """
+    # Patched afresh per load, from the original: a process may load more than one.
+    original = backend.__dict__.setdefault("_semif_cpu_model_params",
+                                           backend._cpu_model_params)
+    backend._cpu_model_params = original
     if not layers or not llama_cpp.llama_supports_gpu_offload():
         return
-    original = backend._cpu_model_params
+    overrides = _expert_overrides(llama_cpp) if cpu_experts else None
 
     def with_gpu(library):
         params = original(library)
         params.n_gpu_layers = layers
+        if overrides is not None:
+            params.tensor_buft_overrides = ctypes.addressof(overrides)
         return params
 
     backend._cpu_model_params = with_gpu
+
+
+class _BuftOverride(ctypes.Structure):
+    # struct llama_model_tensor_buft_override (llama.h); the bindings declare
+    # the field as a bare pointer and offer no way to fill it.
+    _fields_ = [("pattern", ctypes.c_char_p), ("buft", ctypes.c_void_p)]
+
+
+_kept_alive: list = []  # llama.cpp reads the override list after we return
+
+
+def _expert_overrides(llama_cpp):
+    """A NULL-terminated override list sending expert tensors to CPU memory."""
+    lib_dir = Path(llama_cpp.__file__).resolve().parent / "lib"
+    ggml_cpu = ctypes.CDLL(str(next(lib_dir.glob("libggml-cpu.so*"))))
+    ggml_cpu.ggml_backend_cpu_buffer_type.restype = ctypes.c_void_p
+    cpu = ggml_cpu.ggml_backend_cpu_buffer_type()
+    pattern = ctypes.c_char_p(rb"\.ffn_(up|down|gate|gate_up)_exps")
+    table = (_BuftOverride * 2)(_BuftOverride(pattern.value, cpu), _BuftOverride(None, None))
+    _kept_alive.extend([ggml_cpu, pattern, table])
+    return table
 
 
 def _quantization(kind: str):

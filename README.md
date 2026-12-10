@@ -150,6 +150,16 @@ Face. Machines without a CUDA GPU fall back to a single small model on the
 CPU, which is much slower and less accurate. **Model** in Settings → Ad
 removal switches to the faster single-model scan.
 
+**Model** also offers Qwen4-35B-A3B as the checker instead of the 27B
+(experimental). It is a mixture of experts: 35B weights, about 3B of them used
+per token, so with its experts in RAM and the rest on the GPU it checks a line
+as fast as the 27B (about 1.3 s) in 3 GB of video memory. It is a 35 GB
+download and needs a llama.cpp newer than any llama-cpp-python release, which
+`./install.sh ai` builds from a pinned commit. In a first comparison it matched
+the 27B where sponsor reads have clear lead-ins, and both still miss some
+host-read ads that run in the show's own voice. Switching back is a pick in
+the same menu.
+
 It's tuned to skip too little rather than too much. Host-read sponsor
 segments and inserted commercials are caught. A TV-promo spot that is all
 trailer audio and no call to action sometimes isn't. If it gets an episode
