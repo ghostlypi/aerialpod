@@ -44,7 +44,8 @@ uninstall() {
 # not on PyPI, so they live in their own venv rather than the app's. The
 # daemon only ever runs ads/pipeline.py under this venv's python; an install
 # without it simply receives ad timestamps from a peer that has one.
-AI_VENV_DIR="$HOME/.local/opt/$APP-ai"
+# AERIALPOD_AI_VENV moves it, as it does for the daemon (ads/detector.py).
+AI_VENV_DIR="${AERIALPOD_AI_VENV:-$HOME/.local/opt/$APP-ai}"
 SEMIF_REF=23cf1f39fc9534fe81437200959b6dfc7106e45a   # TheoLeeCJ/SemIf, pinned
 
 install_ai() {

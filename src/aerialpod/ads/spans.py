@@ -14,6 +14,8 @@ something.
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 
 # Detector models, by the key stored in app_state["ads_model"].
@@ -119,7 +121,10 @@ CPU_MODEL = "qwen3.5-4b-cpu"
 # can be handed to peers (lan/files.py). 5: the 9B + 27B cascade, with word
 # timing at ad edges. 6: speech Whisper skipped — an ad in another language —
 # is transcribed on its own pass (untranscribed()).
-VERSION = 6
+# 7: check regions also start at sponsor wording, and grow while the checker
+# still hears an ad at their edge (SPONSOR_CUE, check_regions()), and spans
+# reach into untranscribed audio at their edges (_reach_into_gaps()).
+VERSION = 7
 
 
 def model_tag(key: str) -> str:
@@ -138,6 +143,14 @@ ENTER_P = 0.80           # P(ad) that opens a span
 STAY_P = 0.40            # P(ad) that keeps one open
 MERGE_GAP_MS = 5_000     # spans closer than this are one ad break
 MIN_SPAN_MS = 8_000      # anything shorter is not worth a seek
+GAP_BRIDGE_MS = 45_000   # a span reaches this far into untranscribed audio beside it
+SEGMENTER = "viterbi"    # or "hysteresis" (ENTER_P / STAY_P): how lines become spans
+# viterbi: the price of opening or of closing a span, in log-odds. Swept 2–8
+# over Qwen4 check output (13 + 4 labelled episodes): 3 caught 82% and 72% of
+# paid-ad speech where hysteresis caught 77% and 62%, at the same show cut and
+# with no false spans. 8 needs 16 log-odds of evidence, which a 15 s produced
+# spot does not have.
+SWITCH_COST = 3.0
 
 # Worded against the false positives that matter most. A tech or movie show
 # talking *about* products reads a lot like an ad, and an earlier wording that
@@ -172,10 +185,23 @@ GAP_MIN_S = 4.0
 def untranscribed(segments: list[tuple], duration_s: float,
                   min_s: float = GAP_MIN_S) -> list[tuple[float, float]]:
     """(start_s, end_s) of each stretch, at least `min_s` long, that no
-    Whisper segment covers: between segments, and before the first and after
-    the last."""
+    transcribed word covers: between segments, before the first and after
+    the last — and inside a segment whose words leave a stretch out.
+
+    Words, where a segment has them, because Whisper's segment bounds can
+    stretch over speech it never wrote down: a 15-second segment of a dozen
+    words, the rest of an ad read gone. Bounds alone hid 7 of the 27 minutes
+    of such holes in a 50-hour backlog.
+    """
+    spans_: list[tuple[float, float]] = []
+    for start_s, end_s, _text, *rest in segments:
+        words = rest[0] if rest else None
+        if words:
+            spans_ += [(w[0], w[1]) for w in words]
+        else:
+            spans_.append((start_s, end_s))
     gaps, covered = [], 0.0
-    for start_s, end_s, *_ in sorted(segments, key=lambda s: s[0]):
+    for start_s, end_s in sorted(spans_):
         if start_s - covered >= min_s:
             gaps.append((covered, start_s))
         covered = max(covered, end_s)
@@ -224,13 +250,28 @@ FINE_MIN_MS = 3_000      # second-look lines: a sentence or two, not a paragraph
 FINE_MAX_MS = 8_000
 
 
+# Sponsor wording, generic to any show. Only ever a reason to look closer —
+# the checker still decides. The scan is weakest exactly where hosts read
+# sponsors in the show's own voice: it gave 0.00–0.05 to "thanks again to
+# Fastmail for supporting the show… join.fastmail.com slash will", so the
+# checker never saw most of such reads. Seeding on these phrases put 99.9% of
+# host-read ad time in front of the checker, against 90.9%, for 27% more
+# checker lines (1.5% of lines match).
+SPONSOR_CUE = re.compile(
+    r"\bsponsor(ed|s|ing)?\b|\bbrought to you by\b"
+    r"|\bsupport(ing|s)? (for )?(the|this|our) (show|podcast|episode)\b"
+    r"|\b(presenting|founding) partner\b|\bpromo code\b|\b(offer|use) code\b|\bfree trial\b"
+    r"|\b[a-z0-9]+ ?(\.|dot) ?(com|ai|io|co|net|org|app) ?(/|slash) ?[a-z0-9]+\b",
+    re.IGNORECASE)
+
+
 def candidate_regions(lines: list[Line], probs: list[float]) -> list[tuple[int, int]]:
     """Stretches worth re-checking: every line the scan gave even a modest
-    P(ad), padded and merged. The bar is low on purpose — this decides where
-    to look, not what to skip."""
+    P(ad), or that uses sponsor wording, padded and merged. The bar is low on
+    purpose — this decides where to look, not what to skip."""
     regions: list[list[int]] = []
     for line, p in zip(lines, probs):
-        if p < REGION_P:
+        if p < REGION_P and not SPONSOR_CUE.search(line.text):
             continue
         start, end = max(0, line.start_ms - REGION_PAD_MS), line.end_ms + REGION_PAD_MS
         if regions and start <= regions[-1][1]:
@@ -238,6 +279,75 @@ def candidate_regions(lines: list[Line], probs: list[float]) -> list[tuple[int, 
         else:
             regions.append([start, end])
     return [(a, b) for a, b in regions]
+
+
+def keeps_going(probs: list[float]) -> tuple[bool, bool]:
+    """Whether the checker still hears an ad at a region's start and at its
+    end: either of the two lines at that edge is at STAY_P or above. A 130 s
+    host read seeded by one line only gets that line's ±REGION_PAD_MS, and the
+    checker said 0.96–1.00 right up to the edge of the region it was given."""
+    def edge(ps: list[float]) -> bool:
+        return any(p >= STAY_P for p in ps)
+    return edge(probs[:2]), edge(probs[-2:])
+
+
+MAX_GROW = 4             # how many REGION_PAD_MS steps a region may grow, each side
+
+
+def check_regions(segments: list[tuple], regions: list[tuple[int, int]],
+                  score) -> tuple[list[tuple[int, int]], list[Line], list[float]]:
+    """Re-check each region in short lines with `score` (lines -> P(ad) each),
+    growing it while the checker still hears an ad at its edge (keeps_going).
+    Returns the regions as grown, and every checked line with its P(ad).
+
+    A side grows by REGION_PAD_MS at a time, at most MAX_GROW times, never
+    past the episode or into a neighbouring region. Only the new lines are
+    checked, behind the two edge lines they continue from, which go along as
+    context and are scored again (two lines' cost).
+
+    A step with no transcript in it does not stop the growth: an untranscribed
+    stretch next to an ad is seldom silence. It is a produced spot over music,
+    a sting, or speech Whisper skipped, and the ad often carries on after it.
+    """
+    if not segments:
+        return [], [], []
+    episode_end = int(max(seg[1] for seg in segments) * 1000)
+    grown: list[tuple[int, int]] = []
+    fine: list[Line] = []
+    fine_probs: list[float] = []
+    for i, (start, end) in enumerate(regions):
+        lines = refine_lines(segments, (start, end))
+        if not lines:
+            grown.append((start, end))
+            continue
+        probs = score(lines)
+        floor = grown[-1][1] if grown else 0
+        ceiling = regions[i + 1][0] if i + 1 < len(regions) else episode_end
+        for _ in range(MAX_GROW):
+            left, right = keeps_going(probs)
+            moved = False
+            if right and end < ceiling:
+                new_end = min(end + REGION_PAD_MS, ceiling)
+                more = refine_lines(segments, (end, new_end))
+                end, moved = new_end, True
+                if more:
+                    context = lines[-2:]
+                    probs += score(context + more)[len(context):]
+                    lines += more
+            if left and start > floor:
+                new_start = max(start - REGION_PAD_MS, floor)
+                more = refine_lines(segments, (new_start, start))
+                start, moved = new_start, True
+                if more:
+                    context = lines[:2]
+                    probs = score(more + context)[:len(more)] + probs
+                    lines = more + lines
+            if not moved:
+                break
+        grown.append((start, end))
+        fine += lines
+        fine_probs += probs
+    return grown, fine, fine_probs
 
 
 def refine_lines(segments: list[tuple[float, float, str]],
@@ -327,14 +437,37 @@ def ad_probability(result: dict) -> float:
 
 
 def spans_from_probabilities(lines: list[Line], probs: list[float]) -> list[list[float]]:
-    """Hysteresis over per-line P(ad) → [[start_ms, end_ms, confidence], ...].
+    """Per-line P(ad) → [[start_ms, end_ms, confidence], ...].
 
-    A span opens on a confident line and stays open through less confident
-    ones, because the middle of an ad read ("…use code PODCAST at checkout")
-    is often more ambiguous than its first sentence. Confidence is the mean
-    P(ad) of the lines inside, which is what the players' skip threshold reads.
+    Which lines are ad is decided by _viterbi() or by hysteresis (SEGMENTER).
+    Either way the middle of an ad read ("…use code PODCAST at checkout") may
+    be less certain than its first sentence and must not split the span.
+    Confidence is the mean P(ad) of the lines inside, which is what the
+    players' skip threshold reads.
     """
     assert len(lines) == len(probs)
+    raw = _viterbi(lines, probs) if SEGMENTER == "viterbi" else _hysteresis(lines, probs)
+
+    merged: list[list] = []
+    for span in raw:
+        if merged and span[0] - merged[-1][1] < MERGE_GAP_MS:
+            last = merged[-1]
+            last[1] = span[1]
+            last[2] += span[2]
+            last[3] += span[3]
+        else:
+            merged.append(list(span))
+
+    _reach_into_gaps(lines, merged)
+    return [
+        [start, end, round(total / n, 3)]
+        for start, end, total, n in merged
+        if end - start >= MIN_SPAN_MS
+    ]
+
+
+def _hysteresis(lines: list[Line], probs: list[float]) -> list[list]:
+    """A span opens on a line at ENTER_P and stays open while lines hold STAY_P."""
     raw: list[list] = []  # [start, end, sum_p, n]
     open_span = None
     for line, p in zip(lines, probs):
@@ -349,19 +482,67 @@ def spans_from_probabilities(lines: list[Line], probs: list[float]) -> list[list
             open_span = None
     if open_span is not None:
         raw.append(open_span)
+    return raw
 
-    merged: list[list] = []
-    for span in raw:
-        if merged and span[0] - merged[-1][1] < MERGE_GAP_MS:
-            last = merged[-1]
-            last[1] = span[1]
-            last[2] += span[2]
-            last[3] += span[3]
+
+def _viterbi(lines: list[Line], probs: list[float]) -> list[list]:
+    """The ad/show labelling of the lines that best fits their P(ad), where
+    every switch between the two costs SWITCH_COST.
+
+    Each line argues for "ad" by its log-odds, weighted by its length in
+    8-second units, so a long line says more than a short one. A dip in the
+    middle of a host read — the hosts telling a sponsor's story in the show's
+    own voice — ends the span only if it outweighs closing and reopening it;
+    a single confident line inside conversation (a show's own plug "brought to
+    you by our subscribers") opens one only if it outweighs the same.
+    """
+    best_show, best_ad = 0.0, float("-inf")
+    back: list[tuple[bool, bool]] = []   # per line: did each state come from "ad"?
+    for line, p in zip(lines, probs):
+        p = min(max(p, 1e-3), 1 - 1e-3)
+        evidence = math.log(p / (1 - p)) * (line.end_ms - line.start_ms) / 8000
+        show_from_ad = best_ad - SWITCH_COST > best_show
+        ad_from_ad = best_ad >= best_show - SWITCH_COST
+        best_show, best_ad = (max(best_show, best_ad - SWITCH_COST),
+                              max(best_ad, best_show - SWITCH_COST) + evidence)
+        back.append((show_from_ad, ad_from_ad))
+    is_ad = best_ad > best_show
+    states = []
+    for show_from_ad, ad_from_ad in reversed(back):
+        states.append(is_ad)
+        is_ad = ad_from_ad if is_ad else show_from_ad
+    states.reverse()
+
+    raw: list[list] = []  # [start, end, sum_p, n]
+    for i, (line, p, ad) in enumerate(zip(lines, probs, states)):
+        if not ad:
+            continue
+        if raw and i > 0 and states[i - 1]:
+            raw[-1][1] = line.end_ms
+            raw[-1][2] += p
+            raw[-1][3] += 1
         else:
-            merged.append(list(span))
+            raw.append([line.start_ms, line.end_ms, p, 1])
+    return raw
 
-    return [
-        [start, end, round(total / n, 3)]
-        for start, end, total, n in merged
-        if end - start >= MIN_SPAN_MS
-    ]
+
+def _reach_into_gaps(lines: list[Line], spans: list[list]) -> None:
+    """Stretch each span over untranscribed audio at its edges, up to
+    GAP_BRIDGE_MS, never over a transcribed line.
+
+    A gap between two ad lines is already inside their span. One at a span's
+    edge is not: "…here it is", 28 s with no transcript, then the spot. What
+    Whisper leaves untranscribed beside an ad is seldom the show — speech it
+    skips gets its own pass (untranscribed()) — but a produced spot over music,
+    a sting or a jingle, so it goes with the ad. Before the first line the gap
+    reaches back to the start of the episode; after the last line nothing is
+    known of the audio, so a span's end stays put there.
+    """
+    if not GAP_BRIDGE_MS:
+        return
+    for span in spans:
+        before = max((ln.end_ms for ln in lines if ln.end_ms <= span[0]), default=0)
+        span[0] = max(before, span[0] - GAP_BRIDGE_MS)
+        after = min((ln.start_ms for ln in lines if ln.start_ms >= span[1]), default=None)
+        if after is not None:
+            span[1] = min(after, span[1] + GAP_BRIDGE_MS)

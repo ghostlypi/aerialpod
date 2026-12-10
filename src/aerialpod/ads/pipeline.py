@@ -373,8 +373,7 @@ def cascade(segments: list, lines: list, podcast: str, episode: str,
     _free_gpu()  # the scan model is gone once score_lines returns; let its memory go too
 
     regions = spans.candidate_regions(lines, probs)
-    to_check = [spans.refine_lines(segments, region) for region in regions]
-    total = sum(map(len, to_check))
+    total = sum(len(spans.refine_lines(segments, region)) for region in regions)
     print(f"scan: {len(regions)} region(s), "
           f"{sum(b - a for a, b in regions) / 60000:.1f} min, {total} lines to check",
           file=sys.stderr, flush=True)
@@ -387,14 +386,22 @@ def cascade(segments: list, lines: list, podcast: str, episode: str,
               file=sys.stderr, flush=True)
         return lines, probs
 
-    fine, fine_probs, done = [], [], 0
-    for region_lines in to_check:
-        lo = 0.65 + 0.35 * done / total
-        done += len(region_lines)
-        fine += region_lines
-        fine_probs += score_lines(detector, check, region_lines, podcast, episode,
-                                  (lo, 0.65 + 0.35 * done / total), "checking")
-    return spans.combine(lines, probs, fine, fine_probs, regions)
+    done = 0
+
+    def check_lines(batch: list) -> list[float]:
+        # Progress is against the first estimate; regions that grow push it
+        # past, so it is capped short of done until the end.
+        nonlocal done
+        lo = min(0.65 + 0.35 * done / total, 0.99)
+        done += len(batch)
+        return score_lines(detector, check, batch, podcast, episode,
+                           (lo, min(0.65 + 0.35 * done / total, 0.99)), "checking")
+
+    grown, fine, fine_probs = spans.check_regions(segments, regions, check_lines)
+    print(f"check: {len(fine)} lines; regions grew by "
+          f"{(sum(b - a for a, b in grown) - sum(b - a for a, b in regions)) / 1000:.0f} s",
+          file=sys.stderr, flush=True)
+    return spans.combine(lines, probs, fine, fine_probs, grown)
 
 
 def score_lines(detector, key: str, lines: list, podcast: str, episode: str,
