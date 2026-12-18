@@ -57,7 +57,23 @@ install_ai() {
         PIP=(uv pip install --python "$AI_VENV_DIR/bin/python")
         REBUILD=(--reinstall --no-cache)
     else
-        python3 -m venv --clear "$AI_VENV_DIR"
+        # No uv: find a 3.12 to build the venv from. The system python3 is
+        # usually newer, and torch, PyAV and friends ship no wheels for it —
+        # pip then tries to compile them and dies on missing headers.
+        AI_PY=${AERIALPOD_AI_PYTHON:-}
+        if [[ -z $AI_PY ]]; then
+            for candidate in "$(command -v python3.12 || true)" \
+                             "$HOME/miniforge3/envs/$APP-ai-py/bin/python3.12"; do
+                [[ -n $candidate && -x $candidate ]] && { AI_PY=$candidate; break; }
+            done
+        fi
+        if [[ -z $AI_PY ]]; then
+            AI_PY=python3
+            echo "warning: no Python 3.12 found (install uv, or set AERIALPOD_AI_PYTHON);" >&2
+            echo "         trying $("$AI_PY" --version 2>&1), which may lack wheels." >&2
+        fi
+        echo "Using $AI_PY ($("$AI_PY" --version 2>&1))"
+        "$AI_PY" -m venv --clear "$AI_VENV_DIR"
         "$AI_VENV_DIR/bin/pip" install --quiet --upgrade pip
         PIP=("$AI_VENV_DIR/bin/pip" install)
         REBUILD=(--force-reinstall --no-cache-dir --no-deps)
