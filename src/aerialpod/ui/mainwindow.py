@@ -137,6 +137,9 @@ class MainWindow(QMainWindow):
         self.settings_page.themeChanged.connect(self.theme.apply)
         self.settings_page.adsSkipChanged.connect(self.player.set_ads_enabled)
         client.adsStatus.connect(self.settings_page.show_ads_status)
+        # Pairing writes the key in the daemon; without this the page keeps
+        # showing whatever code it read when the window was built.
+        client.pairingChanged.connect(self.settings_page.refresh_pairing_code)
 
         self.home_page = HomePage(self.queue, client)
         self.home_page.playRequested.connect(self.play_episode)
