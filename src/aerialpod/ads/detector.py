@@ -44,8 +44,7 @@ FAILURE_MARK = "⚠"                # starts each failure note in the status
 RESUME_SETTLE_MS = 30_000        # after waking, let the GPU driver come back first
 
 # What pipeline.py's PROGRESS phases mean, for the status line.
-PHASES = {"transcribing": "transcribing", "scanning": "scanning for ads",
-          "checking": "double-checking ad breaks", "detecting": "finding ads"}
+PHASES = {"transcribing": "transcribing", "detecting": "finding ads"}
 TRANSCRIPT_MAX_AGE = 30 * 86400
 
 

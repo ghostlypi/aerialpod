@@ -1,7 +1,7 @@
 """Find the ads in one audio file. Runs under the detector venv, not the app's.
 
     python pipeline.py --audio EP.mp3 --podcast "Show" --episode "Title" \
-        [--model qwen3.5-4b] [--transcript CACHE.json]
+        [--model qwen4-35b-a3b-freetoken] [--transcript CACHE.json]
 
 Prints one JSON object on stdout:
     {"duration_ms": int, "spans": [[start_ms, end_ms, confidence], ...],
@@ -11,7 +11,9 @@ Prints one JSON object on stdout:
 and "PROGRESS <0..1> <phase>" lines on stderr for whoever is watching.
 
 Two models, run one after the other so they never share the GPU: Whisper for a
-timed transcript, then SemIf for one ad/content decision per transcript line.
+timed transcript, then SemIf for one ad/content decision per transcript line,
+asked of Qwen4 35B-A3B through FreeToken (ft_scorer.py, in a venv of its own)
+or, failing that, through llama.cpp.
 The transcript is cached when --transcript is given, because it is the slow,
 model-independent half and a re-run with another detector model can reuse it.
 
@@ -190,7 +192,6 @@ def load_detector(key: str):
     spec = spans.MODELS[key]
     if spec["backend"] == "llamacpp":
         import llama_cpp
-        from huggingface_hub import hf_hub_download
         from semif_phase1 import llamacpp_backend
 
         # llama.cpp logs a line per branch restore — thousands an episode, all
@@ -200,10 +201,7 @@ def load_detector(key: str):
         _quiet_llama = llama_cpp.llama_log_callback(lambda _level, _text, _data: None)
         llama_cpp.llama_log_set(_quiet_llama, None)
 
-        for extra in spec.get("gguf_extra", ()):  # later shards of a split GGUF
-            hf_hub_download(spec["gguf_repo"], extra, revision=spec["gguf_revision"])
-        gguf = hf_hub_download(spec["gguf_repo"], spec["gguf_file"],
-                               revision=spec["gguf_revision"])
+        gguf = _gguf(spec)
         _offload(llamacpp_backend, llama_cpp, spec.get("gpu_layers", 0),
                  spec.get("cpu_experts", False))
         model, tokenizer, metadata = llamacpp_backend.load_model(
@@ -211,15 +209,16 @@ def load_detector(key: str):
         )
         metadata["source"] = spec["source"]
         return model, tokenizer, metadata, llamacpp_backend.score_shared
+    raise ValueError(f"{key} is not a llama.cpp model")
 
-    from semif_phase1.core import load_causal_model
-    from semif_phase1.shared import score_shared
 
-    if spec.get("quantize"):
-        model, tokenizer, metadata = _load_quantized(spec)
-    else:
-        model, tokenizer, metadata = load_causal_model(spec["source"], spec["revision"], "cuda")
-    return model, tokenizer, metadata, score_shared
+def _gguf(spec: dict) -> str:
+    """The local path of a spec's GGUF, downloaded at its pinned revision."""
+    from huggingface_hub import hf_hub_download
+
+    for extra in spec.get("gguf_extra", ()):  # later shards of a split GGUF
+        hf_hub_download(spec["gguf_repo"], extra, revision=spec["gguf_revision"])
+    return hf_hub_download(spec["gguf_repo"], spec["gguf_file"], revision=spec["gguf_revision"])
 
 
 def _tokenizer_source(spec: dict) -> str:
@@ -288,68 +287,9 @@ def _expert_overrides(llama_cpp):
     return table
 
 
-def _quantization(kind: str):
-    """int8 for the 4B (8 GB in BF16); nf4 for the 9B, which is ~5 GB at 4 bits."""
-    import torch
-    import transformers
-
-    if kind == "nf4":
-        return transformers.BitsAndBytesConfig(
-            load_in_4bit=True, bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16,
-            # The 9B's output layer is untied from its input embeddings and, with
-            # a 248k vocabulary, 2 GB in BF16 — which bitsandbytes leaves alone
-            # by default and an 8 GB card then cannot spare. Quantize it too: the
-            # readout only compares two answer-letter logits, and both move together.
-            # (The list only has to be non-empty and not name lm_head.)
-            llm_int8_skip_modules=["visual"],
-        )
-    return transformers.BitsAndBytesConfig(load_in_8bit=True)
-
-
-def _load_quantized(spec: dict):
-    """SemIf's load_causal_model(), plus a bitsandbytes config.
-
-    Qwen3.5-4B is ~8 GB of BF16 weights and the 9B ~18 GB, neither of which an
-    8 GB laptop GPU can hold; in int8 and nf4 they are about half and a quarter. SemIf's scorers only need the forward pass and the
-    native cache, so they run on the quantized model unchanged — but its loader
-    has no quantization switch, hence this copy of it.
-    """
-    import torch
-    import transformers
-
-    common = {"revision": spec["revision"], "trust_remote_code": False}
-    config = transformers.AutoConfig.from_pretrained(spec["source"], **common)
-    tokenizer = transformers.AutoTokenizer.from_pretrained(spec["source"], **common)
-    cls = transformers.AutoModelForCausalLM
-    if config.model_type in {"qwen3_5", "qwen3_5_text"}:
-        # Text only: the checkpoint also carries a vision tower SemIf never uses.
-        cls = transformers.Qwen3_5ForCausalLM
-        config = config.get_text_config()
-    model = cls.from_pretrained(
-        spec["source"],
-        config=config,
-        dtype=torch.bfloat16,
-        device_map={"": "cuda:0"},
-        quantization_config=_quantization(spec["quantize"]),
-        low_cpu_mem_usage=True,
-        **common,
-    )
-    model.eval()
-    metadata = {
-        "source": spec["source"],
-        "revision": spec["revision"],
-        "dtype": f"{spec['quantize']} (bitsandbytes)",
-        "device": "cuda:0",
-        "torch_version": torch.__version__,
-        "transformers_version": transformers.__version__,
-    }
-    return model, tokenizer, metadata
-
-
 def _usable(key: str) -> str:
     """The GPU model, or the CPU one where there is no CUDA device to run it."""
-    if spans.MODELS[key]["backend"] not in ("torch", "cascade"):
+    if spans.MODELS[key]["backend"] != "freetoken":
         return key
     import torch
 
@@ -363,45 +303,90 @@ def detect(lines: list, podcast: str, episode: str, key: str) -> list[float]:
     return score_lines(load_detector(key), key, lines, podcast, episode)
 
 
-def cascade(segments: list, lines: list, podcast: str, episode: str,
-            spec: dict) -> tuple[list, list[float]]:
-    """Scan every line with one model, then re-check the stretches it flagged,
-    in shorter lines, with a bigger one (spans.candidate_regions)."""
-    scan, check = spec["scan"], spec["check"]
-    probs = score_lines(load_detector(scan), scan, lines, podcast, episode,
-                        (0.5, 0.65), "scanning")
-    _free_gpu()  # the scan model is gone once score_lines returns; let its memory go too
+def freetoken_python() -> Path | None:
+    """The FreeToken venv's interpreter, if `install.sh ai` set one up."""
+    venv = Path(os.environ.get("AERIALPOD_FREETOKEN_VENV")
+                or Path.home() / ".local/opt/aerialpod-freetoken")
+    python = venv / "bin/python"
+    return python if python.exists() else None
 
-    regions = spans.candidate_regions(lines, probs)
-    total = sum(len(spans.refine_lines(segments, region)) for region in regions)
-    print(f"scan: {len(regions)} region(s), "
-          f"{sum(b - a for a, b in regions) / 60000:.1f} min, {total} lines to check",
-          file=sys.stderr, flush=True)
-    if not total:
-        return lines, probs
-    try:
-        detector = load_detector(check)
-    except Exception as exc:  # noqa: BLE001 — a missing or broken checker must not lose the scan
-        print(f"{check} unavailable ({exc}); keeping the scan's result",
+
+def freetoken(lines: list, podcast: str, episode: str, spec: dict) -> list[float]:
+    """P(ad) for every line from one pass of FreeToken (ft_scorer.py), or from
+    the same model on llama.cpp where FreeToken is missing or fails: same
+    weights, same scores, about five times slower."""
+    python = freetoken_python()
+    if python is None:
+        print(f"no FreeToken venv; using {spec['fallback']} on llama.cpp",
               file=sys.stderr, flush=True)
-        return lines, probs
+        return detect(lines, podcast, episode, spec["fallback"])
+    try:
+        return _freetoken_pass(python, lines, podcast, episode, spec)
+    except Exception as exc:  # noqa: BLE001 — out of GPU memory, mostly
+        print(f"FreeToken failed ({exc}); using {spec['fallback']} on llama.cpp",
+              file=sys.stderr, flush=True)
+        return detect(lines, podcast, episode, spec["fallback"])
 
-    done = 0
 
-    def check_lines(batch: list) -> list[float]:
-        # Progress is against the first estimate; regions that grow push it
-        # past, so it is capped short of done until the end.
-        nonlocal done
-        lo = min(0.65 + 0.35 * done / total, 0.99)
-        done += len(batch)
-        return score_lines(detector, check, batch, podcast, episode,
-                           (lo, min(0.65 + 0.35 * done / total, 0.99)), "checking")
+def _freetoken_pass(python: Path, lines: list, podcast: str, episode: str,
+                    spec: dict) -> list[float]:
+    import subprocess
+    import tempfile
 
-    grown, fine, fine_probs = spans.check_regions(segments, regions, check_lines)
-    print(f"check: {len(fine)} lines; regions grew by "
-          f"{(sum(b - a for a, b in grown) - sum(b - a for a, b in regions)) / 1000:.0f} s",
-          file=sys.stderr, flush=True)
-    return spans.combine(lines, probs, fine, fine_probs, grown)
+    from semif_phase1.core import softmax
+    from semif_phase1.direct import encode_prompt
+    from semif_phase1.shared import _state_prefix
+    from transformers import AutoTokenizer
+
+    weights = spans.MODELS[spec["weights"]]
+    tokenizer = AutoTokenizer.from_pretrained(_tokenizer_source(weights),
+                                              revision=weights["revision"])
+    gguf = _gguf(weights)
+
+    # The prompts are built here, exactly as llama.cpp's path builds them;
+    # FreeToken only sees token ids.
+    job, rows_per_block = [], []
+    for block in spans.blocks(lines):
+        rows = spans.decisions(lines, block, podcast, episode)
+        encoded = [encode_prompt(tokenizer, row, MAX_TOKENS) for row in rows]
+        prefix = _state_prefix(tokenizer, rows[0]["state"])
+        if any(ids[:len(prefix)] != prefix for ids, _, _ in encoded):
+            raise ValueError("a block's prompts do not share its prefix")
+        job.append({"prefix": prefix,
+                    "suffixes": [ids[len(prefix):] for ids, _, _ in encoded],
+                    "slots": [slots for _, slots, _ in encoded]})
+        rows_per_block.append(rows)
+
+    probs: list[float] = [0.0] * len(lines)
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+        json.dump(job, f)
+        f.flush()
+        command = [str(python), str(Path(__file__).with_name("ft_scorer.py")), gguf, f.name,
+                   "--config", json.dumps(spec.get("config", {})), *spec["serve_args"]]
+        # Its log goes to our stderr, which the daemon keeps the tail of.
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, text=True,
+                                env=dict(os.environ, PYTHONWARNINGS="ignore"))
+        assert proc.stdout is not None
+        done = 0
+        try:
+            for line in proc.stdout:
+                logits = json.loads(line)["logits"]
+                for row, row_logits in zip(rows_per_block[done], logits, strict=True):
+                    option_ids = [o["id"] for o in row["options"]]
+                    probs[int(row["id"])] = softmax(row_logits)[option_ids.index("ad")]
+                done += 1
+                progress(0.5 + 0.5 * done / len(job), "detecting")
+            proc.wait()
+        finally:
+            # Whatever went wrong here, the GPU must be free again before
+            # the caller falls back to llama.cpp.
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        if proc.returncode != 0 or done != len(job):
+            raise RuntimeError(f"ft_scorer exited with {proc.returncode} after "
+                               f"{done} of {len(job)} blocks")
+    return probs
 
 
 def score_lines(detector, key: str, lines: list, podcast: str, episode: str,
@@ -409,41 +394,18 @@ def score_lines(detector, key: str, lines: list, podcast: str, episode: str,
                 phase: str = "detecting") -> list[float]:
     """P(ad) for every line, with an already-loaded detector."""
     model, tokenizer, metadata, score_shared = detector
-    on_gpu = spans.MODELS[key]["backend"] == "torch"
-    # On the GPU, shared mode branches every question off one copy of the
-    # block's KV cache per question — 40-odd copies of a 2k-token cache does
-    # not fit 8 GB. Questions go in chunks instead; re-prefilling the block per
-    # chunk costs a fraction of a second there. The CPU backend restores
-    # branches one at a time and needs none of this.
-    chunk = 16 if on_gpu else 10_000
-    if on_gpu:
-        import torch
-
-        out_of_memory: tuple = (torch.OutOfMemoryError,)
-    else:
-        out_of_memory = ()
     probs: list[float] = [0.0] * len(lines)
     todo = spans.blocks(lines)
     for i, block in enumerate(todo):
         rows = spans.decisions(lines, block, podcast, episode)
         started = time.monotonic()
-        at = 0
-        while at < len(rows):
-            try:
-                results, _timing = score_shared(model, tokenizer, rows[at:at + chunk],
-                                                metadata, MAX_TOKENS)
-            except out_of_memory:
-                if chunk == 1:
-                    raise
-                chunk //= 2
-                _free_gpu()
-                continue
-            for result in results:
-                probs[int(result["id"])] = spans.ad_probability(result)
-            at += len(results)
-        print(f"block {i + 1}/{len(todo)}: {len(rows)} lines in chunks of "
-              f"{min(chunk, len(rows))}, {time.monotonic() - started:.1f}s",
-              file=sys.stderr, flush=True)
+        # llama.cpp restores the block's state once per question, one at a
+        # time, so a whole block goes in at once.
+        results, _timing = score_shared(model, tokenizer, rows, metadata, MAX_TOKENS)
+        for result in results:
+            probs[int(result["id"])] = spans.ad_probability(result)
+        print(f"block {i + 1}/{len(todo)}: {len(rows)} lines, "
+              f"{time.monotonic() - started:.1f}s", file=sys.stderr, flush=True)
         progress(span[0] + (span[1] - span[0]) * (i + 1) / len(todo), phase)
     return probs
 
@@ -481,8 +443,8 @@ def main() -> None:
     try:
         if not lines:
             probs = []
-        elif spec["backend"] == "cascade":
-            lines, probs = cascade(segments, lines, args.podcast, args.episode, spec)
+        elif spec["backend"] == "freetoken":
+            probs = freetoken(lines, args.podcast, args.episode, spec)
         else:
             probs = detect(lines, args.podcast, args.episode, model)
     except Exception as exc:  # torch's OutOfMemoryError at load, among others

@@ -420,7 +420,8 @@ class SettingsPage(QWidget):
 
         self.ads_model = QComboBox()
         for key, spec in spans.MODELS.items():
-            self.ads_model.addItem(spec["label"], key)
+            if not spec.get("hidden"):  # fallbacks the pipeline picks itself
+                self.ads_model.addItem(spec["label"], key)
         self.ads_model.currentIndexChanged.connect(
             lambda i: self.client.set_state("ads_model", self.ads_model.itemData(i)))
         form.addRow("Model", self.ads_model)

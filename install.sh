@@ -5,6 +5,7 @@
 #   ./install.sh            install or update
 #   ./install.sh uninstall  remove everything it installed
 #   ./install.sh ai         add the local AI ad detector (GPU recommended)
+#   ./install.sh freetoken  (re)install just its FreeToken engine
 #
 # Works on any Fedora/GNOME machine with python3 >= 3.11. On macOS it
 # installs the venv + launcher only (no .desktop/icon; MPRIS is Linux-only).
@@ -28,7 +29,7 @@ uninstall() {
     rm -f "$UNIT_DIR/$DAEMON.service" "$DBUS_DIR/org.aerialpod.Daemon.service"
     command -v systemctl >/dev/null && systemctl --user daemon-reload 2>/dev/null || true
     pipx uninstall "$APP" 2>/dev/null || true
-    rm -rf "$VENV_DIR" "$HOME/.local/opt/$APP-ai"
+    rm -rf "$VENV_DIR" "$HOME/.local/opt/$APP-ai" "$HOME/.local/opt/$APP-freetoken"
     rm -f "$BIN_DIR/$APP" "$BIN_DIR/$DAEMON" "$APPS_DIR/$APP.desktop" \
           "$ICON_DIR/$APP.svg" \
           "$HOME/.local/share/icons/hicolor/256x256/apps/$APP.png"
@@ -78,19 +79,17 @@ install_ai() {
         PIP=("$AI_VENV_DIR/bin/pip" install)
         REBUILD=(--force-reinstall --no-cache-dir --no-deps)
     fi
-    # bitsandbytes loads the Qwen3.5 scan models in 8/4-bit on the GPU; the
-    # llamacpp extra runs GGUF models — the 27B checker, and the CPU fallback.
+    # The llamacpp extra runs the GGUF model when FreeToken can't (below).
     "${PIP[@]}" \
         "semif-phase1[llamacpp] @ git+https://github.com/TheoLeeCJ/SemIf@$SEMIF_REF" \
-        "bitsandbytes>=0.46" \
         "faster-whisper>=1.1" \
         "av<17"   # faster-whisper 1.2 passes metadata_errors=; PyAV 19 rejects it, 16 works
 
-    # llama-cpp-python, rebuilt from a pinned commit: no release yet reads the
-    # Qwen4 checker's GGUF (architecture qwen4exp), and the PyPI one is
-    # CPU-only besides, which leaves either checker at most of a minute per
-    # line. Built with CUDA it runs SemIf's batches on the GPU even for the
-    # weights left in RAM: ~1.3 s a line. That needs a CUDA toolkit matching
+    # llama-cpp-python, rebuilt from a pinned commit: no release yet reads
+    # Qwen4's GGUF (architecture qwen4exp), and the PyPI one is CPU-only
+    # besides. It is the fallback when FreeToken can't run. Built with CUDA it
+    # runs SemIf's batches on the GPU even for the weights left in RAM:
+    # ~1.2 s a line. That needs a CUDA toolkit matching
     # torch's (12.8): nvcc on PATH, /usr/local/cuda, or a conda env made with
     #   conda create -n aerialpod-cuda -c conda-forge cuda-version=12.8 cuda-nvcc \
     #       cuda-cudart-dev libcublas-dev cuda-nvrtc-dev cuda-nvml-dev "gxx_linux-64=14"
@@ -115,14 +114,61 @@ install_ai() {
     env "${BUILD_ENV[@]}" CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)" \
         "${PIP[@]}" "${REBUILD[@]}" \
         "llama-cpp-python @ git+https://github.com/abetlen/llama-cpp-python@$LLAMA_REF" \
-        || echo "note: llama-cpp-python build failed; the Qwen4 checker won't load" >&2
+        || echo "note: llama-cpp-python build failed; no fallback when FreeToken can't run" >&2
     # The rebuild re-resolves numpy, and SemIf pins it.
     "${PIP[@]}" "numpy==2.2.6"
+    install_freetoken
+}
+
+# --- the default detector's engine: FreeToken -------------------------------
+# Qwen4 35B-A3B runs through FreeToken (ads/ft_scorer.py), which needs a newer
+# torch (CUDA 13) than the venv above, so it gets a venv of its own. Without it
+# the pipeline runs the same model on llama.cpp, about five times slower.
+# freetoken-scoring, which reads the answer logits FreeToken otherwise throws
+# away, comes from our fork of it; AERIALPOD_FREETOKEN_SCORING points pip
+# elsewhere (a local checkout's contrib/scoring, say).
+FT_VENV_DIR="${AERIALPOD_FREETOKEN_VENV:-$HOME/.local/opt/$APP-freetoken}"
+FREETOKEN_VERSION=0.2.5
+FLASHINFER_VERSION=0.6.18.post1   # the version freetoken 0.2.5 pins
+FREETOKEN_FORK=ssh://git@reliable-rocky.pi:2222/ghostlypi/FreeToken.git   # jithub
+FREETOKEN_FORK_REF=1a25b147347e65d92f712041aaf1b475ff9a0279   # branch aerialpod
+FREETOKEN_SCORING="${AERIALPOD_FREETOKEN_SCORING:-freetoken-scoring @ git+$FREETOKEN_FORK@$FREETOKEN_FORK_REF#subdirectory=contrib/scoring}"
+
+install_freetoken() {
+    echo "Installing FreeToken into $FT_VENV_DIR…"
+    local release=https://github.com/FlashML-org/FreeToken/releases/download/v$FREETOKEN_VERSION
+    # torch comes from PyPI (its 2.14 wheel is the CUDA 13 build); flashinfer's
+    # prebuilt kernels from its own index; the ggml kernels for GGUF models
+    # from the release's kernel-cache wheel, so nothing needs nvcc.
+    local packages=(
+        "freetoken[accel]==$FREETOKEN_VERSION"
+        "$release/freetoken_kernel_cache-$FREETOKEN_VERSION%2Bcu130-py3-none-linux_x86_64.whl"
+        "flashinfer-python==$FLASHINFER_VERSION"
+        "flashinfer-cubin==$FLASHINFER_VERSION"
+        "flashinfer-jit-cache==$FLASHINFER_VERSION"
+    )
+    local index=(--extra-index-url https://flashinfer.ai/whl
+                 --extra-index-url https://flashinfer.ai/whl/cu130)
+    if command -v uv >/dev/null 2>&1; then
+        uv venv --clear --python 3.12 "$FT_VENV_DIR"
+        uv pip install --python "$FT_VENV_DIR/bin/python" --index-strategy unsafe-best-match \
+            "${index[@]}" "${packages[@]}"
+    else
+        local py=${AERIALPOD_AI_PYTHON:-$(command -v python3.12 || echo python3)}
+        "$py" -m venv --clear "$FT_VENV_DIR"
+        "$FT_VENV_DIR/bin/pip" install --quiet --upgrade pip
+        "$FT_VENV_DIR/bin/pip" install "${index[@]}" "${packages[@]}"
+    fi
+    # --no-deps: it needs only freetoken, and must not re-resolve torch.
+    "$FT_VENV_DIR/bin/python" -m pip --version >/dev/null 2>&1 \
+        && "$FT_VENV_DIR/bin/python" -m pip install --no-deps "$FREETOKEN_SCORING" \
+        || uv pip install --python "$FT_VENV_DIR/bin/python" --no-deps "$FREETOKEN_SCORING"
     echo "Done. Restart the daemon to pick it up:"
     echo "  systemctl --user restart $DAEMON"
     exit 0
 }
 [[ "${1:-}" == "ai" ]] && install_ai
+[[ "${1:-}" == "freetoken" ]] && install_freetoken
 
 # --- app install: pipx if available, else a dedicated venv ---------------
 # Stop the daemon first: rebuilding the venv under a running one pulls its own

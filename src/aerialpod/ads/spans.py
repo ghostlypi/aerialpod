@@ -18,101 +18,79 @@ import math
 import re
 from dataclasses import dataclass
 
-# Detector models, by the key stored in app_state["ads_model"].
+# Detector models, by the key stored in app_state["ads_model"]. One model is
+# shipped; the hidden entries are its fallbacks, which pipeline.py picks on
+# its own and Settings does not offer.
 #
-# Measured on 19 hand-labelled ad breaks across 8 episodes (ads/evaluate.py):
+# Qwen4 35B-A3B, a mixture of experts (35B weights, ~3B used per token), asks
+# SemIf about every line in one pass, through FreeToken (ads/ft_scorer.py).
+# FreeToken keeps the experts in RAM and streams them over PCIe once per
+# forward pass, so it asks a block's questions a dozen at a time: 0.25 s a
+# line on an RTX 5070 Laptop (8 GB), ~3 minutes for a two-hour episode. On a
+# 104-minute episode it found the same four breaks as the 9B-scan + Qwen4-check
+# cascade it replaced, in 191 s against 672.
+#
+# History, on 19 hand-labelled ad breaks across 8 episodes (ads/evaluate.py):
 #
 #                    recall   show cut   false spans   breaks missed
-#   4B alone           90%      134 s          0            3
-#   9B alone           96%      149 s          3            1
-#   9B + 27B           98%       64 s          0            0
-#
-# The 4B and 9B scan Qwen3.5 in 8- and 4-bit on the GPU. The 27B runs as a
-# 4-bit GGUF through SemIf's llama.cpp backend with a third of its layers on
-# the GPU: 1.3 s a line on an RTX 5070 Laptop, against 44 s on the CPU alone.
-# The cascade takes ~10 minutes for a two-hour episode, transcription aside.
-# qwen3.5-4b-cpu is for machines without a CUDA GPU, which pipeline.py falls
-# back to on its own.
+#   Qwen3.5 4B         90%      134 s          0            3
+#   Qwen3.5 9B         96%      149 s          3            1
+#   9B + Qwen3.8 27B   98%       64 s          0            0
 #
 # MiniCPM5-2B was tried and dropped: fast, but on a two-hour tech podcast it
 # scored most lines of conversation above 0.6 and could not be thresholded.
+#
+# Its GGUF architecture (qwen4exp) needs a llama.cpp newer than any
+# llama-cpp-python release (install.sh builds one from git). The root
+# tokenizer needs remote code, which SemIf refuses; the repo's
+# tokenizer-compat copy is the same vocabulary as a plain tokenizers backend.
+_QWEN4 = {
+    "source": "Qwen/Qwen4-35B-A3B",
+    "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "tokenizer_subfolder": "tokenizer-compat",
+    "gguf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "gguf_revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+    # Split in two; llama.cpp finds the second beside the first.
+    "gguf_file": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+    "gguf_extra": ["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"],
+}
 MODELS: dict[str, dict] = {
-    # The default, for a machine that can leave it running overnight: the 9B
-    # scans every line, then the 27B — SemIf's best-scoring model, 0.96 on its
-    # authored decisions against the 4B's 0.81 — re-checks only the stretches
-    # the scan flagged, in short lines, which is what puts the edges right.
-    "cascade-9b-27b": {
-        "label": "Qwen3.5 9B scan + Qwen3.8 27B check (slow, most accurate)",
-        "backend": "cascade",
-        "scan": "qwen3.5-9b-gpu",
-        "check": "qwen3.8-27b",
+    "qwen4-35b-a3b-freetoken": {
+        "label": "Qwen4 35B-A3B",
+        "backend": "freetoken",
+        "weights": "qwen4-35b-a3b",     # its GGUF and tokenizer
+        "fallback": "qwen4-35b-a3b",    # llama.cpp, when FreeToken can't run
+        # An 8 GB card: a 2 GiB expert cache (the least that keeps prefill's
+        # copy overlapped), embeddings in RAM, and the KV and recurrent-state
+        # pools cut to what a block's shared prefix plus 12 questions need.
+        "serve_args": ["--embed-weights", "host", "--max-seq-len", "2560",
+                       "--moe-cache-mem", "2GiB", "--mamba-ssm-cache-dtype", "bfloat16",
+                       "--num-tokens", "8192", "--max-running-requests", "12"],
+        "config": {"linear_state_cache_ratio": 0},
     },
-    # Experimental: the same scan, checked by Qwen4-35B-A3B instead of the
-    # 27B. Kept beside the 27B cascade, not in place of it, so going back is
-    # one pick in Settings.
-    "cascade-9b-qwen4": {
-        "label": "Qwen3.5 9B scan + Qwen4 35B-A3B check (experimental)",
-        "backend": "cascade",
-        "scan": "qwen3.5-9b-gpu",
-        "check": "qwen4-35b-a3b",
-    },
-    "qwen3.5-9b-gpu": {
-        "label": "Qwen3.5 9B, 4-bit on the GPU",
-        "backend": "torch",
-        "quantize": "nf4",
-        "source": "Qwen/Qwen3.5-9B",
-        "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
-    },
-    "qwen3.8-27b": {
-        "label": "Qwen3.8 27B, 4-bit, part on the GPU (slow)",
-        "backend": "llamacpp",
-        "source": "Qwen/Qwen3.8-27B",
-        "revision": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
-        "gguf_repo": "unsloth/Qwen3.8-27B-GGUF",
-        "gguf_revision": "4ca720788d1e01f1bff70c033e0d0028fd02e502",
-        "gguf_file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
-        # Of 64 layers (~0.25 GB each): what an 8 GB card holds once the scan
-        # has let go of it. Ignored by a CPU-only llama.cpp build.
-        "gpu_layers": 24,
-    },
-    # A mixture of experts: 35B weights, ~3B of them used per token. Its GGUF
-    # architecture (qwen4exp) needs a llama.cpp newer than any llama-cpp-python
-    # release (install.sh builds one from git). The root tokenizer needs remote
-    # code, which SemIf refuses; the repo's tokenizer-compat copy is the same
-    # vocabulary as a plain tokenizers backend.
+    # The same model through SemIf's llama.cpp backend, about five times
+    # slower, with the same scores: for when FreeToken is missing or fails.
+    # Every layer on the GPU but the experts, which stay in RAM
+    # (llama.cpp's -ot exps=CPU).
     "qwen4-35b-a3b": {
-        "label": "Qwen4 35B-A3B, 4-bit, part on the GPU (experimental)",
+        **_QWEN4,
+        "label": "Qwen4 35B-A3B on llama.cpp",
         "backend": "llamacpp",
-        "source": "Qwen/Qwen4-35B-A3B",
-        "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
-        "tokenizer_subfolder": "tokenizer-compat",
-        "gguf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
-        "gguf_revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
-        # Split in two; llama.cpp finds the second beside the first.
-        "gguf_file": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
-        "gguf_extra": ["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"],
         "gpu_layers": 40,
         "cpu_experts": True,
+        "hidden": True,
     },
-    "qwen3.5-4b-gpu": {
-        "label": "Qwen3.5 4B, 8-bit on the GPU",
-        "backend": "torch",
-        "quantize": "int8",
-        "source": "Qwen/Qwen3.5-4B",
-        "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
-    },
-    "qwen3.5-4b-cpu": {
-        "label": "Qwen3.5 4B, 4-bit on the CPU (slow)",
+    # No CUDA device, or none free: the CPU alone. Needs ~20 GB of RAM, and
+    # is slow.
+    "qwen4-35b-a3b-cpu": {
+        **_QWEN4,
+        "label": "Qwen4 35B-A3B on the CPU",
         "backend": "llamacpp",
-        "source": "Qwen/Qwen3.5-4B",
-        "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
-        "gguf_repo": "bartowski/Qwen_Qwen3.5-4B-GGUF",
-        "gguf_revision": "4168f45a16a1290d65a4ec0fa312ae917a4c15d6",
-        "gguf_file": "Qwen_Qwen3.5-4B-Q4_K_M.gguf",
+        "hidden": True,
     },
 }
-DEFAULT_MODEL = "cascade-9b-27b"
-CPU_MODEL = "qwen3.5-4b-cpu"
+DEFAULT_MODEL = "qwen4-35b-a3b-freetoken"
+CPU_MODEL = "qwen4-35b-a3b-cpu"
 
 # Bumped whenever a change here would change what is found — the prompt, the
 # thresholds, the line shaping — or what a result records. Results are stamped
